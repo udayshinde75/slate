@@ -9,11 +9,13 @@
 
 #include <gtest/gtest.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <random>
@@ -517,6 +519,77 @@ TEST_F(RollbackTest, RecoveryCanFreeAPageTheCrashAlreadyFreed) {
   ASSERT_NE(database_, nullptr);
   EXPECT_EQ(Rows("SELECT COUNT(*) FROM t"), "1493");
   ExpectIndexMatchesHeap("after recovery");
+}
+
+// A crash can leave half a record at the end of the log. What is committed after
+// that must survive the NEXT crash, or every later session is writing to a log
+// that recovery stops reading before it gets there.
+TEST_F(RollbackTest, CommitsAfterATornLogEndSurviveASecondCrash) {
+  MakeTable();
+  Crash([](Database*, Connection* connection) {
+    Must(connection, "INSERT INTO t VALUES (4, 40)");
+  }, [&] {
+    std::ofstream log(dir_ / "r.slate.wal", std::ios::binary | std::ios::app);
+    log << std::string("\x50\x00\x00\x00half a record", 17);
+  });
+  EXPECT_EQ(Rows("SELECT id FROM t ORDER BY id"), "1;2;3;4");
+  Ok("INSERT INTO t VALUES (5, 50)");
+  Crash([](Database*, Connection* connection) {
+    Must(connection, "INSERT INTO t VALUES (6, 60)");
+    Must(connection, "DELETE FROM t WHERE id = 1");
+  });
+  EXPECT_EQ(Rows("SELECT id FROM t ORDER BY id"), "2;3;4;5;6");
+  ExpectIndexMatchesHeap("after the second crash");
+}
+
+// The refusal has to hold. Closing after a failed open used to record a clean
+// shutdown, so trying again skipped recovery and opened with commits missing.
+TEST_F(RollbackTest, ADamagedLogIsRefusedEveryTime) {
+  MakeTable();
+  Shut();
+  const pid_t pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    auto database = Database::Open(dir_ / "r.slate", Options());
+    if (!database.ok()) ::_exit(20);
+    Must(database.value()->Connect().value().get(), InsertRange(10, 1000));
+    ::kill(::getpid(), SIGKILL);
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFSIGNALED(status));
+  {
+    std::ofstream log(dir_ / "r.slate.wal", std::ios::binary | std::ios::app);
+    log << std::string(3 << 20, 'x');
+  }
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    auto refused = Database::Open(dir_ / "r.slate", Options());
+    ASSERT_FALSE(refused.ok()) << "attempt " << attempt;
+    EXPECT_EQ(refused.status().code(), StatusCode::kCorruption);
+  }
+  // With the damage gone, everything committed is still there.
+  fs::resize_file(dir_ / "r.slate.wal", fs::file_size(dir_ / "r.slate.wal") - (3 << 20));
+  Open();
+  EXPECT_EQ(Rows("SELECT COUNT(*) FROM t"), "993");
+}
+
+TEST_F(RollbackTest, CommitsSurviveAShutdownThatRanOutOfDisk) {
+  MakeTable();
+  ::signal(SIGXFSZ, SIG_IGN);
+  rlimit original{};
+  ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &original), 0);
+  rlimit limited = original;
+  limited.rlim_cur = fs::file_size(dir_ / "r.slate.wal") + 100;
+  ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &limited), 0);
+  const Status failed = Try(InsertRange(10, 3000));
+  const Status closed = database_->Close();
+  Shut();
+  ::setrlimit(RLIMIT_FSIZE, &original);
+  EXPECT_FALSE(failed.ok());
+  EXPECT_FALSE(closed.ok()) << "the caller must hear that the shutdown failed";
+  Open();
+  EXPECT_EQ(Rows("SELECT id, v FROM t ORDER BY id"), "1|10;2|20;3|20");
+  ExpectIndexMatchesHeap("after a failed shutdown");
 }
 
 // Ids used to restart with every session while the log kept its history. A

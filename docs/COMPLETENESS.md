@@ -1,6 +1,6 @@
 # What works, what does not
 
-**566 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
+**572 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
 had drifted apart.
 
 ## Verified end to end, through the CLI
@@ -214,11 +214,26 @@ Undoing an insert is a delete, which exposed older bugs that rollback depends on
   on recovery, which wastes some space.
 - **A completed rollback of an INSERT, then a crash**, replayed the row as zero bytes and aborted.
 
+## Commits that recovery could not see (fixed 2026-12-28)
+
+**572 tests passing on macOS, ASan and UBSan clean.**
+
+Recovery reads the log until the first damaged record. Three things could leave a commit beyond it, or
+stop recovery from running at all:
+
+- **A crash that left half a record at the end of the log.** Later records were appended after it, so a
+  second crash lost everything committed in between. After an unclean shutdown, `LogManager::Open` now
+  cuts the damaged end off. Only one buffer is ever being written, so it refuses to cut more than that
+  (1 MB) and reports corruption instead, leaving the file unchanged.
+- **A failed log write**, as on a full disk. It left a hole, and later commits beyond it were reported
+  durable. The log now refuses all further writes until the database is reopened.
+- **A shutdown or an open that failed partway** was still recorded as a clean shutdown, so the next open
+  skipped recovery. The engine now records one only after everything has been saved.
+
+Commits already stranded behind old damage, by a build from before this change, are not recovered.
+
 ## Known bugs, reproduced and not yet fixed
 
-- **Commits can be lost after two crashes.** If the first crash leaves a half-written record at the end
-  of the log, later records are appended after it. Recovery stops reading at the damage, so a second
-  crash loses everything committed in between. `LogManager::Open` should cut the damaged end off.
 - **A crash in the middle of a split or merge can damage that index.** Each page is logged as its own
   record. With the log cut at 150 points inside such a sequence, 81 left an index disagreeing with its
   table; at 151 points outside one, none did. The table itself was right every time. The sequence

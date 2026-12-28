@@ -19,9 +19,13 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
   // header: opening the disk manager itself marks the database dirty, so the
   // flag has to be read while it still describes the previous session.
   const bool clean = engine->disk_->opened_cleanly();
+  // Until Close() has saved everything, any other way out -- this function
+  // failing included -- must leave the next open to run recovery.
+  engine->disk_->set_clean_on_close(false);
 
   LogManagerOptions lopts = options.log;
   lopts.sync_mode = options.sync_mode;
+  lopts.trim_torn_tail = !clean;   // only a crash can leave one
   std::filesystem::path wal = path;
   wal += ".wal";
   SLATE_ASSIGN_OR_RETURN(engine->log_, LogManager::Open(wal, lopts));
@@ -87,6 +91,7 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
     }
     engine->next_txn_id_ = std::max(engine->next_txn_id_, highest + 1);
   }
+  engine->opened_ = true;
   return engine;
 }
 
@@ -132,10 +137,12 @@ Engine::~Engine() {
 Status Engine::Close() {
   if (closed_) return Status::Ok();
   closed_ = true;
+  if (!opened_) return Status::Ok();   // recovery did not finish; nothing to vouch for
   if (pool_) SLATE_RETURN_IF_ERROR(pool_->FlushAll());
   if (log_) SLATE_RETURN_IF_ERROR(log_->FlushAll());
   if (disk_) {
     disk_->mutable_header().next_txn_id = next_txn_id_;
+    disk_->set_clean_on_close(true);
     SLATE_RETURN_IF_ERROR(disk_->Close());
   }
   return Status::Ok();

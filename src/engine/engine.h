@@ -88,6 +88,7 @@ class Engine {
   std::unique_ptr<Catalog> catalog_;
   RecoveryReport recovery_;
   txn_id_t next_txn_id_ = kFirstUserTxnId;
+  bool opened_ = false;   // Open() finished, recovery included
   bool closed_ = false;
 };
 
