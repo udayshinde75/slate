@@ -46,6 +46,7 @@ slate_add_test(recovery_e2e_test unit/recovery/recovery_e2e_test.cpp)
 slate_add_test(undo_test         unit/recovery/undo_test.cpp)
 slate_add_test(auto_recovery_test recovery/auto_recovery_test.cpp)
 slate_add_test(index_crash_test  recovery/index_crash_test.cpp)
+target_link_libraries(index_crash_test PRIVATE slate)   # drives SQL through the facade
 slate_add_test(btree_concurrency_test stress/btree_concurrency_test.cpp)
 slate_add_test(lexer_test        unit/parser/lexer_test.cpp)
 slate_add_test(parser_test       unit/parser/parser_test.cpp)

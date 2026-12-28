@@ -96,6 +96,19 @@ int CompareEncodedKeys(std::span<const std::byte> a, std::span<const std::byte> 
   return a.size() < b.size() ? -1 : 1;
 }
 
+// The key a row is stored under in an index.
+//
+// The tree insists on distinct keys, so a non-unique index appends the RID: rows
+// sharing a value then get distinct entries that still sort together, and a
+// delete removes exactly one row's entry. Every writer must build keys here, or
+// a delete looks for a key that an insert never wrote.
+Result<EncodedKey> EncodeIndexEntry(const KeySchema& key_schema, const std::vector<Value>& values,
+                                    bool unique, const RID& rid) {
+  SLATE_ASSIGN_OR_RETURN(EncodedKey key, EncodeKey(key_schema, values));
+  if (!unique) AppendRid(rid, &key);
+  return key;
+}
+
 // --- Index scan -------------------------------------------------------------
 //
 // Looks the key up in the B+ tree and fetches the one matching row, instead of
@@ -133,9 +146,13 @@ class IndexScanExecutor final : public Executor {
       prefix.push_back(value);
     }
 
+    if (!prefix.empty()) {
+      SLATE_ASSIGN_OR_RETURN(prefix_key_, EncodePartial(prefix));
+    }
+
     // A range scan seeks to its lower bound and walks forward until the upper
-    // bound is passed. Both bounds are encoded as full keys so the comparison
-    // is a memcmp on encoded bytes -- which is the whole reason the key codec
+    // bound is passed. Both bounds are encoded like keys so the comparison is a
+    // memcmp on encoded bytes -- which is the whole reason the key codec
     // guarantees sign(memcmp(encode(a), encode(b))) == sign(compare(a, b)).
     if (plan_->lower != nullptr) {
       std::vector<Value> lower_values = prefix;
@@ -155,18 +172,16 @@ class IndexScanExecutor final : public Executor {
     tree_ = std::make_unique<BPlusTree>(
         BPlusTree::Open(context_.pool, plan_->index->root_page_id, key_schema_));
 
-    // A FULL equality match is a point lookup: at most one entry can match, so
-    // Lookup is enough. A PARTIAL match is not -- several entries share the
-    // prefix -- so it walks the range instead, which is why this branch checks
-    // the prefix covers every indexed column rather than merely that no bound
-    // was given.
+    // A FULL equality match on a UNIQUE index is a point lookup: at most one
+    // entry can match, so Lookup is enough. A partial match, or any match on a
+    // non-unique index, is not -- several entries share the prefix -- so it
+    // walks the range instead.
     // A point lookup returns only a RID, so an INDEX-ONLY scan cannot use it --
     // it needs the key itself. Falling through to the range walk costs one
     // extra comparison and keeps a single code path producing keys.
-    if (!plan_->index_only && !plan_->is_range() &&
+    if (plan_->index->is_unique && !plan_->index_only && !plan_->is_range() &&
         prefix.size() == plan_->index->key_columns.size()) {
-      SLATE_ASSIGN_OR_RETURN(EncodedKey key, EncodeKey(key_schema_, prefix));
-      auto rid = tree_->Lookup(key);
+      auto rid = tree_->Lookup(prefix_key_);
       if (!rid.ok()) {
         if (rid.status().code() == StatusCode::kNotFound) return Status::Ok();
         return std::move(rid).status();
@@ -175,45 +190,33 @@ class IndexScanExecutor final : public Executor {
       return Status::Ok();
     }
 
-    // Seek to the lower bound, or to the start of the equality prefix when
-    // there is no lower bound at all.
-    EncodedKey start;
-    if (has_lower_) {
-      start = lower_key_;
-    } else if (!prefix.empty()) {
-      // Same partial-schema rule as HasPrefix: seeking needs a prefix key, and
-      // encoding a short value list against the full schema is an error.
-      SLATE_ASSIGN_OR_RETURN(start, EncodePartial(prefix));
-    }
-
     // A descending scan walks from the upper bound down to the lower one,
     // which mirrors the ascending case rather than reversing its output --
     // reversing afterwards would mean buffering everything, exactly the cost
     // this exists to avoid.
-    if (plan_->descending) return CollectDescending(prefix);
+    if (plan_->descending) return CollectDescending();
+
+    // Seek to the lower bound, or to the start of the equality prefix when
+    // there is no lower bound at all. An exclusive bound starts past every entry
+    // sharing its value, however many there are.
+    EncodedKey start = has_lower_ ? lower_key_ : prefix_key_;
+    if (has_lower_ && !plan_->lower_inclusive) start = PastPrefix(std::move(start));
 
     for (auto it = start.empty() ? tree_->Begin() : tree_->Seek(start);
          it != tree_->End(); ++it) {
       SLATE_RETURN_IF_ERROR(it.status());
       const std::span<const std::byte> key = it.key();
 
-      // An exclusive lower bound: Seek lands ON the bound, so skip exact
-      // matches. Getting this wrong makes `> 5` behave like `>= 5`.
-      if (has_lower_ && !plan_->lower_inclusive && KeysEqual(key, lower_key_)) continue;
-
       if (has_upper_) {
-        const int cmp = CompareEncoded(key, upper_key_);
+        const int cmp = ComparePrefix(key, upper_key_);
         if (cmp > 0 || (cmp == 0 && !plan_->upper_inclusive)) break;
       }
       // Past the equality prefix means past every row this scan can match --
       // entries are ordered, so there is nothing further to find. With no
       // prefix (an ordered full walk for ORDER BY) there is nothing to leave.
-      if (!prefix.empty() && !HasPrefix(key, prefix)) break;
+      if (ComparePrefix(key, prefix_key_) != 0) break;
 
-      rids_.push_back(it.rid());
-      // The key itself is the answer for an index-only scan, so it is kept
-      // rather than the row it points at.
-      if (plan_->index_only) keys_.emplace_back(key.begin(), key.end());
+      Collect(it);
     }
     return Status::Ok();
   }
@@ -253,58 +256,71 @@ class IndexScanExecutor final : public Executor {
       return std::optional<Row>{std::move(row)};
     }
 
-    const RID rid = rids_[position_++];
-    auto tuple = plan_->table->heap->GetTuple(rid);
-    if (!tuple.ok()) {
-      // The index pointed at a row that is gone. Treated as no match rather
-      // than an error, since a stale entry is a maintenance problem, not a
-      // query problem -- but it is worth knowing this is where that shows up.
-      return std::optional<Row>{};
+    while (position_ < rids_.size()) {
+      auto tuple = plan_->table->heap->GetTuple(rids_[position_++]);
+      if (!tuple.ok()) {
+        // The index pointed at a row that is gone. Skipped rather than reported,
+        // since a stale entry is a maintenance problem, not a query problem --
+        // but skipped, not treated as the end: the entries after it are good.
+        if (tuple.status().code() == StatusCode::kNotFound) continue;
+        return std::move(tuple).status();
+      }
+      Row row;
+      const auto columns = static_cast<column_id_t>(plan_->table->schema.column_count());
+      for (column_id_t i = 0; i < columns; ++i) {
+        SLATE_ASSIGN_OR_RETURN(Value value, tuple.value().GetValue(plan_->table->schema, i));
+        if (!value.IsNull() && IsVariableLength(value.type())) value = row.Own(value.AsString());
+        row.values.push_back(value);
+      }
+      return std::optional<Row>{std::move(row)};
     }
-    Row row;
-    const auto columns = static_cast<column_id_t>(plan_->table->schema.column_count());
-    for (column_id_t i = 0; i < columns; ++i) {
-      SLATE_ASSIGN_OR_RETURN(Value value, tuple.value().GetValue(plan_->table->schema, i));
-      if (!value.IsNull() && IsVariableLength(value.type())) value = row.Own(value.AsString());
-      row.values.push_back(value);
-    }
-    return std::optional<Row>{std::move(row)};
+    return std::optional<Row>{};
   }
 
   const std::vector<std::string>& output_names() const override { return names_; }
 
  private:
   // Walks the index backwards, applying the same bounds in mirror image.
-  Status CollectDescending(const std::vector<Value>& prefix) {
-    for (auto it = has_upper_ ? tree_->SeekLast(upper_key_) : tree_->Last();
+  Status CollectDescending() {
+    // Start at the last entry the scan may return. An inclusive bound starts
+    // past all of its duplicates; an exclusive one starts before the first.
+    EncodedKey start = has_upper_ ? upper_key_ : prefix_key_;
+    if (!start.empty() && (!has_upper_ || plan_->upper_inclusive)) {
+      start = PastPrefix(std::move(start));
+    }
+
+    for (auto it = start.empty() ? tree_->Last() : tree_->SeekLast(start);
          it != tree_->End(); --it) {
       SLATE_RETURN_IF_ERROR(it.status());
       const std::span<const std::byte> key = it.key();
 
-      // SeekLast lands ON the bound, so an exclusive upper bound skips it --
-      // the mirror of the exclusive-lower rule in the ascending walk.
-      if (has_upper_ && !plan_->upper_inclusive && KeysEqual(key, upper_key_)) continue;
+      // SeekLast lands ON a unique index's exact match, so an exclusive upper
+      // bound still has to skip it.
+      if (has_upper_ && !plan_->upper_inclusive && ComparePrefix(key, upper_key_) == 0) continue;
       if (has_lower_) {
-        const int cmp = CompareEncoded(key, lower_key_);
+        const int cmp = ComparePrefix(key, lower_key_);
         if (cmp < 0 || (cmp == 0 && !plan_->lower_inclusive)) break;
       }
-      if (!prefix.empty() && !HasPrefix(key, prefix)) break;
+      if (ComparePrefix(key, prefix_key_) != 0) break;
 
-      rids_.push_back(it.rid());
-      // The key itself is the answer for an index-only scan, so it is kept
-      // rather than the row it points at.
-      if (plan_->index_only) keys_.emplace_back(key.begin(), key.end());
+      Collect(it);
     }
     return Status::Ok();
+  }
+
+  void Collect(const IndexIterator& it) {
+    rids_.push_back(it.rid());
+    // The key itself is the answer for an index-only scan, so it is kept rather
+    // than the row it points at. Any RID suffix stays on: DecodeKey reads one
+    // value per key column and stops.
+    if (plan_->index_only) keys_.emplace_back(it.key().begin(), it.key().end());
   }
 
   // Encodes a PARTIAL key: fewer values than the index has columns.
   //
   // EncodeKey validates one value per schema column, so a short value list
   // against the full schema fails with "key column N is beyond the supplied
-  // values". Every caller that builds a prefix or a range bound needs this, and
-  // having it in one place is why the bug did not have to be found a fourth
-  // time -- it had already appeared in HasPrefix and in the seek key.
+  // values". Every caller that builds a prefix or a range bound needs this.
   Result<EncodedKey> EncodePartial(const std::vector<Value>& values) const {
     if (values.size() == key_schema_.columns().size()) {
       return EncodeKey(key_schema_, values);
@@ -315,37 +331,31 @@ class IndexScanExecutor final : public Executor {
     return EncodeKey(partial, values);
   }
 
-  // True when `key` starts with the encoded equality prefix. The codec
-  // guarantees a partial key encodes to a byte prefix of any full key sharing
-  // those leading columns, which is what lets a composite index serve a prefix.
-  bool HasPrefix(std::span<const std::byte> key, const std::vector<Value>& prefix) const {
-    if (prefix.empty()) return true;
-    // A PARTIAL key schema, covering only the prefix columns.
-    //
-    // EncodeKey validates that it received one value per schema column, so
-    // passing a short value list against the full schema fails -- and returning
-    // false on that failure silently produced an empty result for every
-    // prefix-plus-range query. The schema has to be trimmed to match.
-    auto encoded = EncodePartial(prefix);
-    if (!encoded.ok()) return false;
-    const std::span<const std::byte> bytes = encoded.value();
-    if (key.size() < bytes.size()) return false;
-    return std::memcmp(key.data(), bytes.data(), bytes.size()) == 0;
+  // Orders a stored key against a bound, looking only at the columns the bound
+  // covers. Zero means the key starts with it.
+  //
+  // A stored key is usually LONGER than a bound: it carries the index's
+  // remaining columns, a RID suffix, or both. Comparing whole keys would sort
+  // `(5, x)` after the bound `5` and drop every row where `a <= 5` is met by
+  // equality. Each column's encoding is self-delimiting, so a byte prefix is
+  // always a whole number of columns.
+  static int ComparePrefix(std::span<const std::byte> key, std::span<const std::byte> bound) {
+    return CompareKeys(key.first(std::min(key.size(), bound.size())), bound);
   }
-  static bool KeysEqual(std::span<const std::byte> a, std::span<const std::byte> b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
-  }
-  static int CompareEncoded(std::span<const std::byte> a, std::span<const std::byte> b) {
-    const size_t common = std::min(a.size(), b.size());
-    const int cmp = common == 0 ? 0 : std::memcmp(a.data(), b.data(), common);
-    if (cmp != 0) return cmp;
-    return a.size() == b.size() ? 0 : (a.size() < b.size() ? -1 : 1);
+
+  // A key sorting after every stored key that starts with `bound`, and before
+  // everything else. What follows a bound is a column's null flag (0x00 or 0x01)
+  // or a RID, and no RID is all ones: that is kInvalidPageId.
+  static EncodedKey PastPrefix(EncodedKey bound) {
+    bound.insert(bound.end(), sizeof(page_id_t), std::byte{0xFF});
+    return bound;
   }
 
   const LogicalIndexScan* plan_;
   ExecutionContext context_;
   KeySchema key_schema_;
   std::unique_ptr<BPlusTree> tree_;   // must outlive iterators taken from it
+  EncodedKey prefix_key_;   // the equality prefix; empty when there is none
   EncodedKey lower_key_;
   EncodedKey upper_key_;
   bool has_lower_ = false;
@@ -1283,7 +1293,8 @@ Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID
       key_values.push_back(row[column]);
     }
     SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, KeySchema::Create(std::move(key_columns)));
-    SLATE_ASSIGN_OR_RETURN(EncodedKey key, EncodeKey(key_schema, key_values));
+    SLATE_ASSIGN_OR_RETURN(EncodedKey key,
+                           EncodeIndexEntry(key_schema, key_values, index->is_unique, rid));
 
     BPlusTree tree = BPlusTree::Open(context.pool, index->root_page_id, key_schema);
     tree.set_log(context.pool_log);
@@ -1293,7 +1304,15 @@ Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID
         [catalog, oid](page_id_t root) { return catalog->UpdateIndexRoot(oid, root); });
 
     if (inserting) {
-      SLATE_RETURN_IF_ERROR(tree.Insert(key, rid));
+      const Status inserted = tree.Insert(key, rid);
+      // In a non-unique index the key names the row, so finding it already there
+      // is not a conflict with another row: it is this row's own entry, left by
+      // an UPDATE to the same value that was rolled back (rollback restores the
+      // heap, not the index). It says exactly what we were about to write.
+      if (!inserted.ok() &&
+          (index->is_unique || inserted.code() != StatusCode::kConstraintViolation)) {
+        return inserted;
+      }
     } else {
       // A missing entry on delete is tolerated: the row may predate the index.
       (void)tree.Remove(key);
@@ -1502,25 +1521,24 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
       }
       SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, KeySchema::Create(std::move(key_columns)));
 
-      SLATE_ASSIGN_OR_RETURN(BPlusTree tree, BPlusTree::Create(context.pool, key_schema));
-      tree.set_log(context.pool_log);
+      // Before the build rather than after it: CreateIndex checks too, but only
+      // once the whole table has been read.
+      if (context.catalog->GetIndex(create->index) != nullptr) {
+        return Status::AlreadyExists("index '" + create->index + "' already exists");
+      }
 
-      SLATE_ASSIGN_OR_RETURN(IndexInfo * info,
-                             context.catalog->CreateIndex(create->index,
-                                                          create->table->oid,
-                                                          tree.root_page_id(),
-                                                          create->columns, create->unique));
-      // A root split must reach the catalog, or reopening finds a stale root
-      // and silently sees part of the index.
-      Catalog* catalog = context.catalog;
-      const index_oid_t oid = info->oid;
-      tree.set_root_changed_handler(
-          [catalog, oid](page_id_t root) { return catalog->UpdateIndexRoot(oid, root); });
+      SLATE_ASSIGN_OR_RETURN(BPlusTree tree,
+                             BPlusTree::Create(context.pool, key_schema, context.pool_log));
 
       // Populate from the existing rows. An index created on a non-empty table
       // that does not backfill is worse than no index: queries would silently
       // miss every row that predates it.
-      TxnContext* txn = context.txn != nullptr ? &context.txn->context() : nullptr;
+      //
+      // BUILT FIRST, REGISTERED LAST. The planner uses any index the catalog
+      // lists, so registering before the backfill meant that a duplicate -- or a
+      // crash -- partway through left a partial index answering queries. Failing
+      // here instead leaks the unreferenced pages, which is waste rather than
+      // wrong answers.
       SeqScanExecutor scan(create->table, context);
       SLATE_RETURN_IF_ERROR(scan.Init());
       for (;;) {
@@ -1530,7 +1548,8 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
         for (const column_id_t column : create->columns) {
           key_values.push_back(next->first.values[column]);
         }
-        SLATE_ASSIGN_OR_RETURN(EncodedKey key, EncodeKey(key_schema, key_values));
+        SLATE_ASSIGN_OR_RETURN(EncodedKey key, EncodeIndexEntry(key_schema, key_values,
+                                                                create->unique, next->second));
         const Status inserted = tree.Insert(key, next->second);
         if (!inserted.ok()) {
           if (inserted.code() == StatusCode::kConstraintViolation) {
@@ -1542,8 +1561,11 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
         }
         ++result->rows_affected;
       }
-      (void)txn;
-      return Status::Ok();
+      // The root is read only now: it moves whenever the backfill splits it.
+      return context.catalog
+          ->CreateIndex(create->index, create->table->oid, tree.root_page_id(), create->columns,
+                        create->unique)
+          .status();
     }
 
     case LogicalOpType::kTransaction:

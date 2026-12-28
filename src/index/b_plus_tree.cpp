@@ -106,13 +106,16 @@ Status BPlusTree::LogSmo(std::span<std::byte> page_bytes, page_id_t page_id) {
                      page_bytes, page_id);
 }
 
-Result<BPlusTree> BPlusTree::Create(BufferPoolManager* pool, KeySchema key_schema) {
+Result<BPlusTree> BPlusTree::Create(BufferPoolManager* pool, KeySchema key_schema,
+                                    LogManager* log) {
   SLATE_CHECK(pool != nullptr, "b+tree needs a buffer pool");
   SLATE_ASSIGN_OR_RETURN(auto guard, pool->NewPage(PageType::kBTreeLeaf));
   const page_id_t root = guard.page_id();
   LeafPage::Initialize(guard.mutable_data(), root);
-  guard.Drop();
-  return BPlusTree{pool, root, std::move(key_schema)};
+  BPlusTree tree{pool, root, std::move(key_schema)};
+  tree.set_log(log);
+  SLATE_RETURN_IF_ERROR(tree.LogSmo(guard.mutable_data(), root));
+  return tree;
 }
 
 BPlusTree BPlusTree::Open(BufferPoolManager* pool, page_id_t root, KeySchema key_schema) {

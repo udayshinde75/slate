@@ -1,6 +1,6 @@
 # What works, what does not
 
-**500 tests passing, ASan clean.** Written after an audit rather than from memory, because the two
+**545 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
 had drifted apart.
 
 ## Verified end to end, through the CLI
@@ -163,16 +163,48 @@ fail under the mutation, which makes it the only one carrying the claim.
 Worth generalising: when an optimisation is *required* to be invisible in its output, the output
 cannot verify it was applied.
 
+## Non-unique indexes, and surviving a crash (fixed 2026-12-28)
+
+**545 tests passing on macOS, ASan and UBSan clean.**
+
+`CREATE INDEX` without `UNIQUE` rejected duplicate values. The tree requires distinct keys and
+expects a non-unique index to append the RID; `AppendRid` existed and was tested, but no SQL path
+called it. Every index test happened to use a column of distinct values, so all of them passed.
+
+What changed:
+
+- Entries in a non-unique index carry the RID, on backfill, insert, update and delete alike.
+- Index scans compare bounds by prefix. This also fixed `a <= 5` on an index over `(a, b)`, which
+  dropped the rows where `a = 5`.
+- `CREATE INDEX` builds the tree first and registers it last. A failed build used to stay registered
+  and answer queries from a partial index.
+- A stale entry is skipped rather than ending the scan.
+
+**Any index plus a crash left a database that would not open.** Two causes: the empty root page was
+never logged, and recovery treated records written outside a transaction as an unfinished one and
+tried to undo them. The older crash tests closed the database cleanly after creating the index, which
+hid both. `IndexesCreatedThroughSqlSurviveACrash` does not.
+
+A database file holding a plain index from before this change must be recreated: its entries have no
+RID, so deletes will not find them.
+
+## Known bugs, reproduced and not yet fixed
+
+- **ROLLBACK does not undo index changes.** After `BEGIN; DELETE ...; ROLLBACK`, the row is back in
+  the table and missing from its indexes, so queries using them silently omit it. The same happens
+  when a statement fails partway, such as an UPDATE that violates a UNIQUE index, and when recovery
+  rolls back an unfinished transaction.
+- **The first transaction of each session survives a crash uncommitted.** `TransactionManager` starts
+  ids at 1, which is `kCatalogTxnId`, and recovery treats that id as always committed.
+- **DROP TABLE leaves the table's indexes in the catalog**, so their names cannot be reused.
+
 ## Not implemented, and honest about it
 
 - **Cost-based build-side choice.** The right input is always the build side. Choosing by size needs
   statistics on both inputs.
 - **Correlated subqueries** -- rejected cleanly at bind time rather than misresolved.
-- **Hash join** -- nested-loop only. Correct for every condition, O(n*m) for equijoins.
-- **Index-only scans** -- an index always fetches the heap row, even when the index has every
-  column needed.
-- **NULLs in indexes** -- untested territory; the key codec handles them but no test covers an
-  indexed nullable column end to end.
+- **NULLs in a UNIQUE index** -- two NULLs count as duplicates, where standard SQL allows any number.
+  Ordinary indexes accept them.
 - **String functions**, DATE arithmetic, CAST, `ORDER BY` on an expression.
 
 ## Known-unverified, carried from earlier phases

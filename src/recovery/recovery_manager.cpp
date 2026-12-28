@@ -54,8 +54,15 @@ Result<AnalysisResult> RecoveryManager::Analyze(lsn_t begin_checkpoint_lsn) {
       continue;
     }
 
+    // A record written outside any transaction has no transaction to roll back.
+    // Entering it in the table would invent one, "txn 0", that never commits and
+    // is therefore always a loser. Index maintenance logs this way, so undo used
+    // to be handed an INDEX-INSERT it cannot reverse and recovery failed. Redo
+    // still applies these: only the dirty page table below concerns them.
+    const bool transactional = record.txn_id != kInvalidTxnId;
+
     // --- transaction table -------------------------------------------------
-    switch (record.type) {
+    if (transactional) switch (record.type) {
       case LogRecordType::kTxnEnd:
         // The transaction is fully resolved -- committed or rolled back and
         // logged as such. Recovery owes it nothing.
