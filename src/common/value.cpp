@@ -1,12 +1,38 @@
 #include <slate/value.h>
 
 #include "macros.h"
+#include "value_cast.h"
 
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <optional>
 
 namespace slate {
+namespace {
+
+// The shortest text that reads back as the same number. std::to_string prints
+// six decimals, which turns 0.0000001 into 0.000000.
+template <typename T>
+std::string FormatFloating(T number) {
+  std::array<char, 64> buffer{};
+  const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), number);
+  return error == std::errc{} ? std::string{buffer.data(), end} : std::to_string(number);
+}
+
+// Where an integer falls relative to a double, without rounding the integer:
+// above 2^53 a double cannot tell neighbouring integers apart.
+int CompareIntegerToDouble(int64_t integer, double real) {
+  if (real >= 9223372036854775808.0) return -1;
+  if (real < -9223372036854775808.0) return 1;
+  const double whole = std::trunc(real);
+  const auto other = static_cast<int64_t>(whole);
+  if (integer != other) return integer < other ? -1 : 1;
+  return real > whole ? -1 : (real < whole ? 1 : 0);
+}
+
+}  // namespace
 
 const char* TypeName(TypeId type) noexcept {
   switch (type) {
@@ -84,7 +110,18 @@ std::optional<int> Value::Compare(const Value& other) const {
     const double x = a.value();
     const double y = b.value();
     if (std::isnan(x) || std::isnan(y)) return std::nullopt;
+    if (type_ == TypeId::kBigInt) return CompareIntegerToDouble(i64_, y);
+    if (other.type_ == TypeId::kBigInt) return -CompareIntegerToDouble(other.i64_, x);
     return x < y ? -1 : (x > y ? 1 : 0);
+  }
+
+  // A DATE counts days and a TIMESTAMP microseconds; compare them as instants.
+  if (type_ != other.type_ && (type_ == TypeId::kTimestamp || other.type_ == TypeId::kTimestamp) &&
+      (type_ == TypeId::kDate || other.type_ == TypeId::kDate)) {
+    const Value& date = type_ == TypeId::kDate ? *this : other;
+    const auto instant = CastValue(date, TypeId::kTimestamp);
+    if (!instant.ok()) return std::nullopt;
+    return type_ == TypeId::kDate ? instant.value().Compare(other) : Compare(instant.value());
   }
 
   auto a = GetBigInt();
@@ -116,12 +153,12 @@ std::string Value::ToString() const {
   if (is_null_) return "NULL";
   switch (type_) {
     case TypeId::kBoolean: return b_ ? "true" : "false";
-    case TypeId::kInteger:
-    case TypeId::kDate:    return std::to_string(i32_);
-    case TypeId::kBigInt:
-    case TypeId::kTimestamp: return std::to_string(i64_);
-    case TypeId::kFloat:   return std::to_string(f_);
-    case TypeId::kDouble:  return std::to_string(d_);
+    case TypeId::kInteger: return std::to_string(i32_);
+    case TypeId::kDate:    return FormatDate(i32_);
+    case TypeId::kBigInt:  return std::to_string(i64_);
+    case TypeId::kTimestamp: return FormatTimestamp(i64_);
+    case TypeId::kFloat:   return FormatFloating(f_);
+    case TypeId::kDouble:  return FormatFloating(d_);
     case TypeId::kVarchar:
     case TypeId::kText:    return std::string{str_.data, str_.size};
     case TypeId::kBlob:    return "<blob " + std::to_string(str_.size) + " bytes>";

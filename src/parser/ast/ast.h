@@ -31,9 +31,9 @@ enum class NodeType : uint8_t {
   kSubquery, kExists, kInSubquery,
   // Statements
   kSelectStmt, kInsertStmt, kUpdateStmt, kDeleteStmt,
-  kCreateTableStmt, kDropTableStmt, kCreateIndexStmt, kTransactionStmt, kExplainStmt,
+  kCreateTableStmt, kDropTableStmt, kCreateIndexStmt, kDropIndexStmt, kAlterTableStmt, kTransactionStmt, kExplainStmt,
   // Fragments
-  kTableRef, kJoinRef,
+  kTableRef, kJoinRef, kSubqueryRef,
 };
 
 struct SourceLocation {
@@ -57,6 +57,9 @@ struct LiteralExpr : Expr {
 struct ColumnRefExpr : Expr {
   std::string_view table;      // empty when unqualified
   std::string_view column;
+  // Set by the binder for `ORDER BY 2` over `*`: which of the table's columns,
+  // where the name alone could mean two.
+  int32_t ordinal = -1;
 };
 
 struct StarExpr : Expr {
@@ -168,6 +171,13 @@ struct BaseTableRef : TableRef {
   std::string_view alias;      // empty when none
 };
 
+// (SELECT ...) AS x (a, b)
+struct SubqueryRef : TableRef {
+  SelectStmt* query = nullptr;
+  std::string_view alias;                 // empty when none
+  std::span<std::string_view> columns;    // empty to keep the query's own names
+};
+
 enum class JoinType : uint8_t { kInner, kLeft, kRight, kFull, kCross };
 const char* JoinTypeName(JoinType type) noexcept;
 
@@ -193,7 +203,26 @@ struct OrderByItem {
   bool nulls_first = true;
 };
 
+enum class SetOp : uint8_t { kNone, kUnion, kIntersect, kExcept };
+const char* SetOpName(SetOp op) noexcept;
+
+// One entry of WITH: a query under a name.
+struct CommonTable {
+  std::string_view name;
+  std::span<std::string_view> columns;
+  SelectStmt* query = nullptr;
+};
+
+// Either a plain SELECT, or, when set_op says so, two of them combined. The parser
+// turns `a UNION b ORDER BY x` into SELECT * FROM (a UNION b) ORDER BY x, so a
+// combined one has nothing but its two sides and perhaps a WITH.
 struct SelectStmt : Statement {
+  SetOp set_op = SetOp::kNone;
+  bool set_all = false;                 // UNION ALL
+  SelectStmt* left = nullptr;
+  SelectStmt* right = nullptr;
+  std::span<CommonTable> with;
+
   std::span<SelectItem> select_list;
   bool distinct = false;
   TableRef* from = nullptr;             // null for `SELECT 1`
@@ -241,6 +270,7 @@ struct CreateTableStmt : Statement {
   std::string_view table;
   std::span<ColumnDef> columns;
   std::span<std::string_view> primary_key;   // table-level PRIMARY KEY (a, b)
+  std::span<std::span<std::string_view>> unique_keys;   // table-level UNIQUE (a, b)
   bool if_not_exists = false;
 };
 
@@ -254,6 +284,22 @@ struct CreateIndexStmt : Statement {
   std::string_view table;
   std::span<std::string_view> columns;
   bool unique = false;
+  bool if_not_exists = false;
+};
+
+struct DropIndexStmt : Statement {
+  std::string_view index;
+  bool if_exists = false;
+};
+
+enum class AlterAction : uint8_t { kAddColumn, kDropColumn, kRenameTable, kRenameColumn };
+
+struct AlterTableStmt : Statement {
+  std::string_view table;
+  AlterAction action = AlterAction::kAddColumn;
+  ColumnDef column;             // ADD
+  std::string_view old_name;    // DROP and RENAME COLUMN
+  std::string_view new_name;    // RENAME
 };
 
 enum class TransactionAction : uint8_t { kBegin, kCommit, kRollback };

@@ -93,21 +93,20 @@ Result<TableStats> CostModel::Gather(TableInfo* table) {
   SLATE_CHECK(table != nullptr, "cannot gather stats for a null table");
   TableStats stats;
 
-  // Walks the page chain, counting pages and live rows.
-  //
-  // O(pages) and run once per planned statement. That is affordable at this
-  // scale and clearly is not at production scale -- real systems keep counters
-  // updated by DML and refresh them with ANALYZE. The honest version of this
-  // comment is: this is a placeholder that is correct, not one that is fast.
-  uint64_t rows = 0;
-  uint64_t pages = 0;
-  for (auto it = table->heap->Begin(); it != table->heap->End(); ++it) {
-    SLATE_RETURN_IF_ERROR(it.status());
-    ++rows;
+  // Counted once, the first time anything asks, and kept up from then on: a full
+  // walk for every statement would cost more than the index it helps to choose.
+  const int64_t estimate = table->row_estimate.load(std::memory_order_relaxed);
+  uint64_t rows = estimate > 0 ? static_cast<uint64_t>(estimate) : 0;
+  if (estimate < 0) {
+    for (auto it = table->heap->Begin(); it != table->heap->End(); ++it) {
+      SLATE_RETURN_IF_ERROR(it.status());
+      ++rows;
+    }
+    table->row_estimate.store(static_cast<int64_t>(rows), std::memory_order_relaxed);
   }
   // Derive pages from rows rather than walking twice; the ratio only has to be
   // right to an order of magnitude for the comparison to hold.
-  pages = std::max<uint64_t>(1, (rows / 50) + 1);
+  const uint64_t pages = (rows / 50) + 1;
 
   stats.row_count = rows;
   stats.page_count = pages;

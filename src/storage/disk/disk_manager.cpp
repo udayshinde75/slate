@@ -48,10 +48,19 @@ Result<std::unique_ptr<DiskManager>> DiskManager::Open(const std::filesystem::pa
   }
 
   OpenFlags flags = OpenFlags::kRead | OpenFlags::kWrite;
-  if (!exists) flags = flags | OpenFlags::kCreate;
+  // Exclusive: if someone else creates it first, theirs must not be overwritten.
+  if (!exists) flags = flags | OpenFlags::kCreate | OpenFlags::kExclusive;
   if (options.no_cache) flags = flags | OpenFlags::kNoCache;
 
   SLATE_ASSIGN_OR_RETURN(dm->file_, FileHandle::Open(path, flags));
+
+  // Two engines on one file would each write pages the other knows nothing about.
+  // This comes before anything is read, and so before the log is touched.
+  SLATE_ASSIGN_OR_RETURN(const bool locked, dm->file_.TryLock());
+  if (!locked) {
+    return Status::InvalidArgument("the database is already open, here or in another program: " +
+                                   path.string());
+  }
 
   if (exists) {
     SLATE_RETURN_IF_ERROR(dm->LoadExisting());

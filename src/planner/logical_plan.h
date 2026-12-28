@@ -22,7 +22,8 @@ namespace slate {
 
 enum class LogicalOpType : uint8_t {
   kGet, kIndexScan, kFilter, kProjection, kSort, kLimit, kDistinct, kAggregate, kJoin,
-  kInsert, kUpdate, kDelete, kCreateTable, kDropTable, kCreateIndex, kTransaction,
+  kDerived, kSetOp,
+  kInsert, kUpdate, kDelete, kCreateTable, kDropTable, kCreateIndex, kDropIndex, kAlterTable, kTransaction,
 };
 
 struct LogicalOp {
@@ -169,6 +170,21 @@ struct LogicalDistinct : LogicalOp {
   LogicalDistinct() : LogicalOp(LogicalOpType::kDistinct) {}
 };
 
+// A query used as a table: a subquery in FROM, or a WITH entry. Passes on the
+// query's own columns and leaves behind any it carried only for its ORDER BY.
+struct LogicalDerived : LogicalOp {
+  LogicalDerived() : LogicalOp(LogicalOpType::kDerived) {}
+  std::vector<std::string> names;
+};
+
+struct LogicalSetOp : LogicalOp {
+  LogicalSetOp() : LogicalOp(LogicalOpType::kSetOp) {}
+  SetOp op = SetOp::kUnion;
+  bool all = false;
+  std::vector<std::string> names;
+  std::vector<TypeId> types;   // what both sides' values are converted to
+};
+
 struct LogicalInsert : LogicalOp {
   LogicalInsert() : LogicalOp(LogicalOpType::kInsert) {}
   TableInfo* table = nullptr;
@@ -181,6 +197,10 @@ struct LogicalInsert : LogicalOp {
   // because `INSERT INTO t (b, a) SELECT x, y` maps the query's first column to
   // the table's second.
   std::vector<column_id_t> target_columns;
+
+  // For INSERT ... SELECT, what each column not in target_columns receives. The
+  // strings belong to the table's schema.
+  std::vector<Value> defaults;
 
   [[nodiscard]] bool from_select() const { return !children.empty(); }
 };
@@ -201,11 +221,22 @@ struct LogicalCreateTable : LogicalOp {
   LogicalCreateTable() : LogicalOp(LogicalOpType::kCreateTable) {}
   std::string table;
   Schema schema;
+  // PRIMARY KEY and UNIQUE, each enforced by an index of its own.
+  struct Key {
+    std::string index;
+    std::vector<column_id_t> columns;
+    bool primary = false;
+  };
+  std::vector<Key> keys;
+  // Per column, its DEFAULT or null. The executor works them out, once, and the
+  // catalog keeps the results.
+  std::vector<const BoundExpr*> defaults;
+  bool already_exists = false;   // IF NOT EXISTS, and it does: nothing to do
 };
 
 struct LogicalDropTable : LogicalOp {
   LogicalDropTable() : LogicalOp(LogicalOpType::kDropTable) {}
-  std::string table;
+  std::string table;   // empty when IF EXISTS found nothing to drop
 };
 
 struct LogicalCreateIndex : LogicalOp {
@@ -214,6 +245,22 @@ struct LogicalCreateIndex : LogicalOp {
   TableInfo* table = nullptr;
   std::vector<column_id_t> columns;
   bool unique = false;
+  bool already_exists = false;
+};
+
+struct LogicalDropIndex : LogicalOp {
+  LogicalDropIndex() : LogicalOp(LogicalOpType::kDropIndex) {}
+  std::string index;   // empty when IF EXISTS found nothing to drop
+};
+
+struct LogicalAlterTable : LogicalOp {
+  LogicalAlterTable() : LogicalOp(LogicalOpType::kAlterTable) {}
+  TableInfo* table = nullptr;
+  AlterAction action = AlterAction::kAddColumn;
+  Schema schema;                            // afterwards; not for kRenameTable
+  std::string new_name;                     // kRenameTable
+  const BoundExpr* default_value = nullptr; // kAddColumn, may be null
+  column_id_t dropped = 0;                  // kDropColumn
 };
 
 struct LogicalTransaction : LogicalOp {

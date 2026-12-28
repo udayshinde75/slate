@@ -1,10 +1,13 @@
 #include "binder.h"
 
+#include "../common/stack_guard.h"
 #include "../common/macros.h"
+#include "../common/value_cast.h"
 #include "cost_model.h"
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <string>
 
 namespace slate {
@@ -19,6 +22,18 @@ bool IEquals(std::string_view a, std::string_view b) {
     }
   }
   return true;
+}
+
+bool IsAggregateName(std::string_view name) {
+  return IEquals(name, "count") || IEquals(name, "sum") || IEquals(name, "avg") ||
+         IEquals(name, "min") || IEquals(name, "max");
+}
+
+// What CAST can do, beyond what a column accepts without being asked.
+bool IsCastable(TypeId from, TypeId to) {
+  if (IsAssignable(from, to) || IsVariableLength(from) || IsVariableLength(to)) return true;
+  if (from == TypeId::kBoolean) return IsNumeric(to);
+  return to == TypeId::kBoolean && (from == TypeId::kInteger || from == TypeId::kBigInt);
 }
 
 }  // namespace
@@ -48,7 +63,110 @@ Result<TableInfo*> Binder::ResolveTable(std::string_view name) {
   if (table == nullptr) {
     return Status{StatusCode::kBindError, "no such table: " + std::string{name}};
   }
+  out_->tables_read.insert(table->oid);
   return table;
+}
+
+Result<TableInfo*> Binder::ResolveWritableTable(std::string_view name) {
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(name));
+  if (IsSystemTable(table->name)) {
+    return Status{StatusCode::kBindError,
+                  "'" + table->name + "' is a system table and cannot be changed directly"};
+  }
+  out_->tables_written.insert(table->oid);
+  return table;
+}
+
+Result<const Expr*> Binder::ResolveOutputReference(const Expr* expr, const SelectStmt* stmt,
+                                                   bool columns_first) {
+  if (expr->type == NodeType::kLiteral) {
+    const Value& value = static_cast<const LiteralExpr*>(expr)->value;
+    if (value.IsNull() || value.type() != TypeId::kBigInt) return expr;
+    int64_t remaining = value.AsBigInt();
+    for (const SelectItem& item : stmt->select_list) {
+      if (remaining < 1) break;
+      if (item.expr->type != NodeType::kStar) {
+        if (--remaining == 0) return static_cast<const Expr*>(item.expr);
+        continue;
+      }
+      const auto* star = static_cast<const StarExpr*>(item.expr);
+      for (const ScopeEntry& entry : scope_) {
+        if (!star->table.empty() && !IEquals(entry.name, star->table)) continue;
+        const auto width = static_cast<int64_t>(entry.table->schema.column_count());
+        if (remaining > width) {
+          remaining -= width;
+          continue;
+        }
+        auto* column = out_->arena.Make<ColumnRefExpr>();
+        column->type = NodeType::kColumnRef;
+        column->table = out_->arena.CopyString(entry.name);
+        column->column = entry.table->schema.column(static_cast<column_id_t>(remaining - 1)).name;
+        column->ordinal = static_cast<int32_t>(entry.column_offset + remaining - 1);
+        return static_cast<const Expr*>(column);
+      }
+    }
+    return Status{StatusCode::kBindError, "position " + std::to_string(value.AsBigInt()) +
+                                              " is not in the select list"};
+  }
+  if (expr->type != NodeType::kColumnRef) return expr;
+  const auto* column = static_cast<const ColumnRefExpr*>(expr);
+  if (!column->table.empty()) return expr;
+  if (columns_first) {
+    for (const ScopeEntry& entry : scope_) {
+      if (entry.table->schema.ColumnIndex(column->column).ok()) return expr;
+    }
+  }
+  for (const SelectItem& item : stmt->select_list) {
+    if (!item.alias.empty() && IEquals(item.alias, column->column)) {
+      return static_cast<const Expr*>(item.expr);
+    }
+  }
+  return expr;
+}
+
+Status Binder::ConvertLiteral(TypeId target, BoundExpr* expr) const {
+  if (target != TypeId::kDate && target != TypeId::kTimestamp) return Status::Ok();
+  if (expr->kind != BoundExprType::kConstant || !IsVariableLength(expr->type)) return Status::Ok();
+  auto* constant = static_cast<BoundConstant*>(expr);
+  // As a timestamp where it carries a time: `day < '2026-01-01 12:00'` is not
+  // the same question as `day < '2026-01-01'`.
+  if (target == TypeId::kDate && !ParseDate(constant->value.AsString()).has_value() &&
+      ParseTimestamp(constant->value.AsString()).has_value()) {
+    target = TypeId::kTimestamp;
+  }
+  auto converted = CastValue(constant->value, target);
+  if (!converted.ok()) return Status{StatusCode::kBindError, converted.status().message()};
+  constant->value = converted.value();
+  constant->type = target;
+  return Status::Ok();
+}
+
+bool Binder::IsRowIndependent(const BoundExpr* expr) {
+  if (expr == nullptr) return true;
+  switch (expr->kind) {
+    case BoundExprType::kConstant:
+    case BoundExprType::kParameter:
+    case BoundExprType::kOuterRef:
+      return true;
+    case BoundExprType::kSubquery: {
+      const auto* subquery = static_cast<const BoundSubquery*>(expr);
+      return IsRowIndependent(subquery->value) &&
+             std::all_of(subquery->outer_values.begin(), subquery->outer_values.end(),
+                         IsRowIndependent);
+    }
+    case BoundExprType::kBinaryOp: {
+      const auto* binary = static_cast<const BoundBinaryOp*>(expr);
+      return IsRowIndependent(binary->left) && IsRowIndependent(binary->right);
+    }
+    case BoundExprType::kUnaryOp:
+      return IsRowIndependent(static_cast<const BoundUnaryOp*>(expr)->operand);
+    case BoundExprType::kFunction: {
+      const auto& arguments = static_cast<const BoundFunction*>(expr)->arguments;
+      return std::all_of(arguments.begin(), arguments.end(), IsRowIndependent);
+    }
+    default:
+      return false;   // conservative: the cost of a wrong no is a slower scan
+  }
 }
 
 // --- type rules ------------------------------------------------------------
@@ -120,45 +238,34 @@ Result<int64_t> Binder::ConstantInteger(const BoundExpr* expr) {
 
 // --- expressions -----------------------------------------------------------
 
-Result<BoundExpr*> Binder::BindColumnRef(const ColumnRefExpr* expr) {
+Result<BoundColumnRef*> Binder::BindLocalColumn(const ColumnRefExpr* expr) {
   const ScopeEntry* found = nullptr;
   column_id_t column_index = 0;
   size_t matches = 0;
+  std::string candidates;
 
   for (const ScopeEntry& entry : scope_) {
     // Qualified references only consider the named table.
     if (!expr->table.empty() && !IEquals(entry.name, expr->table)) continue;
-
-    auto index = entry.table->schema.ColumnIndex(expr->column);
-    if (!index.ok()) continue;
-    ++matches;
-    found = &entry;
-    column_index = index.value();
-  }
-
-  if (matches == 0) {
-    if (!expr->table.empty()) {
-      // Distinguish "no such table in this query" from "no such column in it".
-      const bool table_in_scope = std::any_of(
-          scope_.begin(), scope_.end(),
-          [&](const ScopeEntry& e) { return IEquals(e.name, expr->table); });
-      if (!table_in_scope) {
-        return Status{StatusCode::kBindError,
-                      "no table named '" + std::string{expr->table} + "' in this query"};
+    const size_t columns = entry.table->schema.column_count();
+    for (size_t i = 0; i < columns; ++i) {
+      if (expr->ordinal >= 0
+              ? entry.column_offset + i != static_cast<size_t>(expr->ordinal)
+              : !IEquals(entry.table->schema.column(static_cast<column_id_t>(i)).name,
+                         expr->column)) {
+        continue;
       }
+      ++matches;
+      found = &entry;
+      column_index = static_cast<column_id_t>(i);
+      // Naming the candidates is the difference between a usable error and a
+      // puzzle.
+      if (!candidates.empty()) candidates += " and ";
+      candidates += entry.name.empty() ? "a subquery" : entry.name;
     }
-    return Status{StatusCode::kBindError, "no such column: " + std::string{expr->column}};
   }
+  if (matches == 0) return static_cast<BoundColumnRef*>(nullptr);
   if (matches > 1) {
-    // Naming the candidates is the difference between a usable error and a
-    // puzzle.
-    std::string candidates;
-    for (const ScopeEntry& entry : scope_) {
-      if (entry.table->schema.ColumnIndex(expr->column).ok()) {
-        if (!candidates.empty()) candidates += " and ";
-        candidates += entry.name;
-      }
-    }
     return Status{StatusCode::kBindError, "column '" + std::string{expr->column} +
                                               "' is ambiguous: it appears in " + candidates};
   }
@@ -171,7 +278,151 @@ Result<BoundExpr*> Binder::BindColumnRef(const ColumnRefExpr* expr) {
   // An outer join's nullable side can produce NULL even for a NOT NULL column.
   node->nullable = column.nullable || found->nullable_side;
   node->name = expr->column;
+  return node;
+}
+
+Result<BoundExpr*> Binder::BindColumnRef(const ColumnRefExpr* expr) {
+  SLATE_ASSIGN_OR_RETURN(BoundColumnRef* local, BindLocalColumn(expr));
+  if (local != nullptr) return static_cast<BoundExpr*>(local);
+
+  // Distinguish "no such table in this query" from "no such column in it".
+  const bool table_in_scope =
+      expr->table.empty() ||
+      std::any_of(scope_.begin(), scope_.end(),
+                  [&](const ScopeEntry& e) { return IEquals(e.name, expr->table); });
+  Status not_found{StatusCode::kBindError,
+                   table_in_scope
+                       ? "no such column: " + std::string{expr->column}
+                       : "no table named '" + std::string{expr->table} + "' in this query"};
+  // A table here hides one of the same name further out.
+  if (!expr->table.empty() && table_in_scope) return not_found;
+  return BindOuterColumn(expr, std::move(not_found));
+}
+
+Result<BoundExpr*> Binder::BindOuterColumn(const ColumnRefExpr* expr, Status not_found) {
+  Correlation* link = correlation_;
+  if (link == nullptr) return not_found;
+
+  // Bound as the enclosing query would bind it, which is where its value will be
+  // worked out: under that query's grouping rules, and looking further out still
+  // if it is not there either.
+  SwapState(link->outer);
+  correlation_ = link->parent;
+  auto bound = BindExpr(expr);
+  correlation_ = link;
+  SwapState(link->outer);
+  if (!bound.ok()) {
+    const std::string_view message = bound.status().message();
+    const bool absent = message.starts_with("no such column") || message.starts_with("no table");
+    return absent ? not_found : bound.status();
+  }
+
+  const std::string form = ToSExpression(bound.value());
+  size_t index = 0;
+  while (index < link->forms.size() && link->forms[index] != form) ++index;
+  if (index == link->forms.size()) {
+    link->forms.push_back(form);
+    link->values.push_back(bound.value());
+  }
+  ++link->refs;
+  auto* node = Make<BoundOuterRef>(BoundExprType::kOuterRef, bound.value()->type);
+  node->index = static_cast<uint32_t>(index);
+  node->name = expr->column;
+  node->nullable = bound.value()->nullable;
   return static_cast<BoundExpr*>(node);
+}
+
+void Binder::SwapState(QueryState* other) {
+  std::swap(scope_, other->scope);
+  std::swap(aggregate_, other->aggregate);
+  std::swap(group_key_forms_, other->group_key_forms);
+  std::swap(aggregate_forms_, other->aggregate_forms);
+  std::swap(group_key_types_, other->group_key_types);
+  std::swap(in_aggregate_argument_, other->in_aggregate_argument);
+}
+
+Result<std::unique_ptr<LogicalOp>> Binder::BindNested(const SelectStmt* stmt, Nested kind,
+                                                      std::vector<Column>* columns,
+                                                      std::vector<BoundExpr*>* outer_values) {
+  QueryState state;
+  SwapState(&state);
+  Correlation* const enclosing = correlation_;
+  Correlation link{&state, enclosing, {}, {}, 0};
+  if (kind == Nested::kSubquery) correlation_ = &link;
+  if (kind == Nested::kIsolated) correlation_ = nullptr;
+
+  auto plan = BindSelect(stmt);
+
+  correlation_ = enclosing;
+  SwapState(&state);
+  if (plan.ok()) *columns = std::move(output_columns_);
+  if (outer_values != nullptr) *outer_values = std::move(link.values);
+  return plan;
+}
+
+Status Binder::CheckNameIsFree(std::string_view name) const {
+  // Two entries with the same visible name make every unqualified reference
+  // ambiguous and every qualified one arbitrary.
+  for (const ScopeEntry& entry : scope_) {
+    if (!name.empty() && IEquals(entry.name, name)) {
+      return Status{StatusCode::kBindError,
+                    "table name '" + std::string{name} + "' appears twice; use an alias"};
+    }
+  }
+  return Status::Ok();
+}
+
+Result<std::unique_ptr<LogicalOp>> Binder::BindDerived(
+    const SelectStmt* query, std::string name, std::span<const std::string_view> columns,
+    Nested kind) {
+  SLATE_RETURN_IF_ERROR(CheckNameIsFree(name));
+  // WITH entries are bound wherever they are used, so a chain of them that each
+  // use the last one twice doubles at every step.
+  if (out_->derived_tables.size() >= 500) {
+    return Status{StatusCode::kBindError, "the statement uses too many subqueries"};
+  }
+
+  std::vector<Column> output;
+  SLATE_ASSIGN_OR_RETURN(std::unique_ptr<LogicalOp> plan, BindNested(query, kind, &output));
+  if (!columns.empty()) {
+    if (columns.size() != output.size()) {
+      return Status{StatusCode::kBindError, "'" + name + "' names " +
+                                                std::to_string(columns.size()) +
+                                                " columns but its query has " +
+                                                std::to_string(output.size())};
+    }
+    for (size_t i = 0; i < columns.size(); ++i) output[i].name = columns[i];
+  }
+
+  auto derived = std::make_unique<LogicalDerived>();
+  for (const Column& column : output) derived->names.push_back(column.name);
+  derived->children.push_back(std::move(plan));
+
+  auto info = std::make_unique<TableInfo>();
+  info->name = name;
+  info->schema = Schema::ForQuery(std::move(output));
+
+  ScopeEntry entry;
+  entry.name = std::move(name);
+  entry.table = info.get();
+  entry.index = static_cast<uint32_t>(scope_.size());
+  entry.column_offset = static_cast<column_id_t>(ScopeWidth());
+  out_->derived_tables.push_back(std::move(info));
+  scope_.push_back(std::move(entry));
+  return std::unique_ptr<LogicalOp>{std::move(derived)};
+}
+
+std::optional<column_id_t> Binder::OwnColumn(const Expr* expr, const TableInfo* table) const {
+  if (expr == nullptr || expr->type != NodeType::kColumnRef) return std::nullopt;
+  const auto* column = static_cast<const ColumnRefExpr*>(expr);
+  // In a subquery, `c.id` may be the enclosing query's column even though this
+  // table has an `id` as well.
+  if (!column->table.empty() && (scope_.empty() || !IEquals(scope_[0].name, column->table))) {
+    return std::nullopt;
+  }
+  auto index = table->schema.ColumnIndex(column->column);
+  if (!index.ok()) return std::nullopt;
+  return index.value();
 }
 
 const char* AggregateKindName(AggregateKind kind) noexcept {
@@ -189,8 +440,14 @@ const char* AggregateKindName(AggregateKind kind) noexcept {
 bool Binder::ContainsAggregate(const Expr* expr) {
   if (expr == nullptr) return false;
   switch (expr->type) {
-    case NodeType::kFunctionCall:
-      return true;   // every function slate knows is an aggregate, for now
+    case NodeType::kFunctionCall: {
+      const auto* call = static_cast<const FunctionCallExpr*>(expr);
+      if (IsAggregateName(call->name)) return true;
+      return std::any_of(call->arguments.begin(), call->arguments.end(),
+                         [](const Expr* argument) { return ContainsAggregate(argument); });
+    }
+    case NodeType::kCast:
+      return ContainsAggregate(static_cast<const CastExpr*>(expr)->operand);
     case NodeType::kBinaryOp: {
       const auto* binary = static_cast<const BinaryOpExpr*>(expr);
       return ContainsAggregate(binary->left) || ContainsAggregate(binary->right);
@@ -231,7 +488,136 @@ bool Binder::IsGroupingKey(const Expr* expr) const {
          group_key_forms_.end();
 }
 
+Result<BoundExpr*> Binder::BindScalarFunction(const FunctionCallExpr* expr) {
+  struct Spec {
+    std::string_view name;
+    ScalarFunction function;
+    size_t min_arguments;
+    size_t max_arguments;
+  };
+  static constexpr Spec kSpecs[] = {
+      {"upper", ScalarFunction::kUpper, 1, 1},     {"lower", ScalarFunction::kLower, 1, 1},
+      {"length", ScalarFunction::kLength, 1, 1},   {"substr", ScalarFunction::kSubstr, 2, 3},
+      {"substring", ScalarFunction::kSubstr, 2, 3}, {"trim", ScalarFunction::kTrim, 1, 1},
+      {"replace", ScalarFunction::kReplace, 3, 3}, {"abs", ScalarFunction::kAbs, 1, 1},
+      {"round", ScalarFunction::kRound, 1, 2},     {"floor", ScalarFunction::kFloor, 1, 1},
+      {"ceil", ScalarFunction::kCeil, 1, 1},       {"ceiling", ScalarFunction::kCeil, 1, 1},
+      {"coalesce", ScalarFunction::kCoalesce, 1, SIZE_MAX},
+      {"nullif", ScalarFunction::kNullIf, 2, 2},   {"year", ScalarFunction::kYear, 1, 1},
+      {"month", ScalarFunction::kMonth, 1, 1},     {"day", ScalarFunction::kDay, 1, 1},
+  };
+  const Spec* spec = nullptr;
+  for (const Spec& candidate : kSpecs) {
+    if (IEquals(candidate.name, expr->name)) spec = &candidate;
+  }
+  const std::string name{expr->name};
+  if (spec == nullptr) return Status{StatusCode::kBindError, "no such function: " + name};
+  if (expr->star || expr->distinct) {
+    return Status{StatusCode::kBindError, name + " takes neither * nor DISTINCT"};
+  }
+  if (expr->arguments.size() < spec->min_arguments ||
+      expr->arguments.size() > spec->max_arguments) {
+    return Status{StatusCode::kBindError, "wrong number of arguments to " + name};
+  }
+
+  auto* node = Make<BoundFunction>(BoundExprType::kFunction, TypeId::kInvalid);
+  node->function = spec->function;
+  node->arguments = out_->arena.MakeArray<BoundExpr*>(expr->arguments.size());
+  for (size_t i = 0; i < expr->arguments.size(); ++i) {
+    SLATE_ASSIGN_OR_RETURN(node->arguments[i], BindExpr(expr->arguments[i]));
+  }
+
+  const auto mismatch = [&](const BoundExpr* argument, const char* wanted) {
+    return Status{StatusCode::kBindError,
+                  name + " needs " + wanted + ", got " + TypeName(argument->type)};
+  };
+  // kInvalid is a NULL or a parameter, which only running the statement can judge.
+  const auto is_string = [](const BoundExpr* e) {
+    return e->type == TypeId::kInvalid || IsVariableLength(e->type);
+  };
+  const auto is_number = [](const BoundExpr* e) {
+    return e->type == TypeId::kInvalid || IsNumeric(e->type);
+  };
+  BoundExpr* first = node->arguments[0];
+
+  switch (spec->function) {
+    case ScalarFunction::kUpper:
+    case ScalarFunction::kLower:
+    case ScalarFunction::kTrim:
+    case ScalarFunction::kReplace:
+      for (const BoundExpr* argument : node->arguments) {
+        if (!is_string(argument)) return mismatch(argument, "a string");
+      }
+      node->type = TypeId::kVarchar;
+      break;
+    case ScalarFunction::kLength:
+      if (!is_string(first)) return mismatch(first, "a string");
+      node->type = TypeId::kBigInt;
+      break;
+    case ScalarFunction::kSubstr:
+      if (!is_string(first)) return mismatch(first, "a string");
+      for (size_t i = 1; i < node->arguments.size(); ++i) {
+        if (!is_number(node->arguments[i]) || IsFloating(node->arguments[i]->type)) {
+          return mismatch(node->arguments[i], "whole numbers");
+        }
+      }
+      node->type = TypeId::kVarchar;
+      break;
+    case ScalarFunction::kAbs:
+    case ScalarFunction::kRound:
+    case ScalarFunction::kFloor:
+    case ScalarFunction::kCeil:
+      if (!is_number(first)) return mismatch(first, "a number");
+      if (node->arguments.size() == 2 &&
+          (!is_number(node->arguments[1]) || IsFloating(node->arguments[1]->type))) {
+        return mismatch(node->arguments[1], "a whole number of digits");
+      }
+      if (first->type != TypeId::kInvalid) {
+        node->type = IsFloating(first->type) ? TypeId::kDouble : TypeId::kBigInt;
+      }
+      break;
+    case ScalarFunction::kCoalesce:
+      for (BoundExpr* argument : node->arguments) {
+        SLATE_RETURN_IF_ERROR(ConvertLiteral(node->type, argument));
+        const TypeId merged = CommonType(node->type, argument->type);
+        if (merged == TypeId::kInvalid && argument->type != TypeId::kInvalid) {
+          return Status{StatusCode::kBindError,
+                        name + " cannot mix " + TypeName(node->type) + " and " +
+                            TypeName(argument->type)};
+        }
+        node->type = merged;
+      }
+      break;
+    case ScalarFunction::kNullIf:
+      SLATE_RETURN_IF_ERROR(ConvertLiteral(first->type, node->arguments[1]));
+      if (CommonType(first->type, node->arguments[1]->type) == TypeId::kInvalid &&
+          first->type != TypeId::kInvalid && node->arguments[1]->type != TypeId::kInvalid) {
+        return mismatch(node->arguments[1], TypeName(first->type));
+      }
+      node->type = first->type;
+      break;
+    case ScalarFunction::kYear:
+    case ScalarFunction::kMonth:
+    case ScalarFunction::kDay:
+      SLATE_RETURN_IF_ERROR(ConvertLiteral(TypeId::kDate, first));
+      if (first->type != TypeId::kDate && first->type != TypeId::kTimestamp &&
+          first->type != TypeId::kInvalid) {
+        return mismatch(first, "a DATE or TIMESTAMP");
+      }
+      node->type = TypeId::kBigInt;
+      break;
+    case ScalarFunction::kCast:
+      break;   // has its own syntax; see BindExpr
+  }
+  return static_cast<BoundExpr*>(node);
+}
+
 Result<BoundExpr*> Binder::BindFunctionCall(const FunctionCallExpr* expr) {
+  if (!IsAggregateName(expr->name)) return BindScalarFunction(expr);
+  if (in_aggregate_argument_) {
+    return Status{StatusCode::kBindError, "aggregates cannot be nested: " +
+                                              std::string{expr->name}};
+  }
   if (aggregate_ == nullptr) {
     return Status{StatusCode::kBindError,
                   "aggregate " + std::string{expr->name} +
@@ -274,10 +660,19 @@ Result<BoundExpr*> Binder::BindFunctionCall(const FunctionCallExpr* expr) {
   if (!expr->star) {
     // The argument is evaluated against the SCANNED row, so bare columns are
     // resolved normally rather than against grouping slots.
+    const size_t outer_refs = correlation_ != nullptr ? correlation_->refs : 0;
     in_aggregate_argument_ = true;
     auto argument = BindExpr(expr->arguments[0]);
     in_aggregate_argument_ = false;
     SLATE_RETURN_IF_ERROR(argument.status());
+    std::set<column_id_t> own;
+    CollectBoundColumns(argument.value(), &own);
+    if (correlation_ != nullptr && correlation_->refs != outer_refs && own.empty()) {
+      // Standard SQL computes such an aggregate in the enclosing query.
+      return Status{StatusCode::kBindError, std::string{expr->name} +
+                                                " over the enclosing query's columns only is "
+                                                "not supported in a subquery"};
+    }
     aggregate.argument = argument.value();
     if ((kind == AggregateKind::kSum || kind == AggregateKind::kAvg) &&
         !IsNumeric(aggregate.argument->type) && aggregate.argument->type != TypeId::kInvalid) {
@@ -331,55 +726,64 @@ Result<BoundExpr*> Binder::BindSubquery(const SelectStmt* query, SubqueryKind ki
                                         const Expr* value, bool negated) {
   BoundExpr* bound_value = nullptr;
   if (value != nullptr) {
-    // The left side of IN belongs to the OUTER query, so it is bound before the
-    // scope is swapped.
+    // The left side of IN belongs to the OUTER query.
     SLATE_ASSIGN_OR_RETURN(bound_value, BindExpr(value));
   }
 
-  // A fresh scope: the inner query's names resolve against its own FROM clause.
-  // Saving and restoring rather than nesting is what makes this uncorrelated --
-  // an inner reference to an outer column simply fails to resolve, which is the
-  // correct error until correlated subqueries are supported.
-  std::vector<ScopeEntry> outer_scope;
-  outer_scope.swap(scope_);
-  LogicalAggregate* outer_aggregate = aggregate_;
-  aggregate_ = nullptr;
-
-  auto plan = BindSelect(query);
-
-  scope_.swap(outer_scope);
-  aggregate_ = outer_aggregate;
-  SLATE_RETURN_IF_ERROR(plan.status());
+  std::vector<Column> columns;
+  std::vector<BoundExpr*> outer_values;
+  SLATE_ASSIGN_OR_RETURN(std::unique_ptr<LogicalOp> plan,
+                         BindNested(query, Nested::kSubquery, &columns, &outer_values));
 
   // Cardinality rules, enforced here because only the binder knows the shape.
-  const auto* projection = plan.value().get();
-  while (projection != nullptr && projection->kind != LogicalOpType::kProjection) {
-    projection = projection->children.empty() ? nullptr : projection->children[0].get();
+  if (kind != SubqueryKind::kExists && columns.size() != 1) {
+    return Status{StatusCode::kBindError,
+                  "a subquery used as a value must return exactly one column, not " +
+                      std::to_string(columns.size())};
   }
-  if (projection != nullptr) {
-    const auto* proj = static_cast<const LogicalProjection*>(projection);
-    const size_t columns = proj->visible_columns == 0 ? proj->expressions.size()
-                                                      : proj->visible_columns;
-    if (kind != SubqueryKind::kExists && columns != 1) {
-      return Status{StatusCode::kBindError,
-                    "a subquery used as a value must return exactly one column, not " +
-                        std::to_string(columns)};
+  if (kind == SubqueryKind::kIn) {
+    SLATE_RETURN_IF_ERROR(ConvertLiteral(columns[0].type, bound_value));
+    if (bound_value->type != TypeId::kInvalid && columns[0].type != TypeId::kInvalid &&
+        CommonType(bound_value->type, columns[0].type) == TypeId::kInvalid) {
+      return Status{StatusCode::kBindError, std::string{"IN cannot compare "} +
+                                                TypeName(bound_value->type) + " with " +
+                                                TypeName(columns[0].type)};
     }
   }
 
-  auto* node = Make<BoundSubquery>(BoundExprType::kSubquery,
-                                   kind == SubqueryKind::kScalar ? TypeId::kInvalid
-                                                                 : TypeId::kBoolean);
+  auto* node = Make<BoundSubquery>(
+      BoundExprType::kSubquery,
+      kind == SubqueryKind::kScalar ? columns[0].type : TypeId::kBoolean);
   node->subquery_kind = kind;
   node->value = bound_value;
   node->negated = negated;
-  node->plan = plan.value().get();
-  out_->subquery_plans.push_back(std::move(plan).value());
+  node->plan = plan.get();
+  if (!outer_values.empty()) {
+    node->outer_values = out_->arena.MakeArray<BoundExpr*>(outer_values.size());
+    for (size_t i = 0; i < outer_values.size(); ++i) node->outer_values[i] = outer_values[i];
+  }
+  out_->subquery_plans.push_back(std::move(plan));
   return static_cast<BoundExpr*>(node);
 }
 
 Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
   if (expr == nullptr) return Status{StatusCode::kBindError, "missing expression"};
+  if (StackIsLow()) return Status{StatusCode::kBindError, "the expression is nested too deeply"};
+
+  // Above an aggregate a row holds [group keys..., aggregate results...], so a
+  // whole expression that IS a grouping key -- `v / 20` under GROUP BY v / 20 --
+  // binds to that key's slot rather than being worked out again from columns
+  // that no longer exist there.
+  if (aggregate_ != nullptr && !in_aggregate_argument_ && expr->type != NodeType::kColumnRef) {
+    const std::string form = ToSExpression(expr);
+    for (size_t i = 0; i < group_key_forms_.size(); ++i) {
+      if (group_key_forms_[i] != form) continue;
+      auto* slot = Make<BoundColumnRef>(BoundExprType::kColumnRef, group_key_types_[i]);
+      slot->column_index = static_cast<column_id_t>(i);
+      slot->name = "group";
+      return static_cast<BoundExpr*>(slot);
+    }
+  }
 
   switch (expr->type) {
     case NodeType::kLiteral: {
@@ -399,14 +803,20 @@ Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
         // Above the aggregate, a row holds [group keys..., aggregate results...].
         // A grouping key therefore binds to its SLOT in that row, not to its
         // position in the scanned table -- which keeps the select list correct
-        // by construction rather than by a rewrite afterwards.
-        const std::string form = ToSExpression(expr);
-        for (size_t i = 0; i < group_key_forms_.size(); ++i) {
-          if (group_key_forms_[i] != form) continue;
-          auto* slot = Make<BoundColumnRef>(BoundExprType::kColumnRef,
-                                            group_key_types_[i]);
+        // by construction rather than by a rewrite afterwards. Compared as
+        // columns, not as text: `t.d` and `d` are the same one.
+        SLATE_ASSIGN_OR_RETURN(const BoundColumnRef* local,
+                               BindLocalColumn(static_cast<const ColumnRefExpr*>(expr)));
+        if (local == nullptr) return BindColumnRef(static_cast<const ColumnRefExpr*>(expr));
+        for (size_t i = 0; i < aggregate_->group_keys.size(); ++i) {
+          const BoundExpr* key = aggregate_->group_keys[i];
+          if (key->kind != BoundExprType::kColumnRef ||
+              static_cast<const BoundColumnRef*>(key)->column_index != local->column_index) {
+            continue;
+          }
+          auto* slot = Make<BoundColumnRef>(BoundExprType::kColumnRef, key->type);
           slot->column_index = static_cast<column_id_t>(i);
-          slot->name = static_cast<const ColumnRefExpr*>(expr)->column;
+          slot->name = local->name;
           return static_cast<BoundExpr*>(slot);
         }
         const auto* column = static_cast<const ColumnRefExpr*>(expr);
@@ -419,6 +829,23 @@ Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
 
     case NodeType::kFunctionCall:
       return BindFunctionCall(static_cast<const FunctionCallExpr*>(expr));
+
+    case NodeType::kCast: {
+      const auto* cast = static_cast<const CastExpr*>(expr);
+      SLATE_ASSIGN_OR_RETURN(BoundExpr* operand, BindExpr(cast->operand));
+      if (!IsCastable(operand->type, cast->target)) {
+        return Status{StatusCode::kBindError, std::string{"cannot CAST "} +
+                                                  TypeName(operand->type) + " to " +
+                                                  TypeName(cast->target)};
+      }
+      auto* node = Make<BoundFunction>(BoundExprType::kFunction, cast->target);
+      node->function = ScalarFunction::kCast;
+      node->arguments = out_->arena.MakeArray<BoundExpr*>(1);
+      node->arguments[0] = operand;
+      node->length = cast->length;
+      node->nullable = operand->nullable;
+      return static_cast<BoundExpr*>(node);
+    }
 
     case NodeType::kSubquery:
       return BindSubquery(static_cast<const SubqueryExpr*>(expr)->query,
@@ -462,7 +889,18 @@ Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
           }
         }
         result_type = TypeId::kBoolean;
+      } else if (binary->op == BinaryOp::kLike || binary->op == BinaryOp::kConcat) {
+        for (const BoundExpr* side : {left, right}) {
+          if (side->type != TypeId::kInvalid && !IsVariableLength(side->type)) {
+            return Status{StatusCode::kBindError, std::string{BinaryOpName(binary->op)} +
+                                                      " needs strings, got " +
+                                                      TypeName(side->type)};
+          }
+        }
+        result_type = binary->op == BinaryOp::kLike ? TypeId::kBoolean : TypeId::kVarchar;
       } else if (IsComparisonOp(binary->op)) {
+        SLATE_RETURN_IF_ERROR(ConvertLiteral(left->type, right));
+        SLATE_RETURN_IF_ERROR(ConvertLiteral(right->type, left));
         const TypeId common = CommonType(left->type, right->type);
         if (common == TypeId::kInvalid && left->type != TypeId::kInvalid &&
             right->type != TypeId::kInvalid) {
@@ -479,13 +917,27 @@ Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
                                                     TypeName(left->type) + " and " +
                                                     TypeName(right->type)};
         }
-        if (binary->op == BinaryOp::kConcat) {
-          result_type = TypeId::kVarchar;
-        } else if (IsVariableLength(common)) {
+        const auto is = [&](TypeId a, TypeId b) { return left->type == a && right->type == b; };
+        const auto whole = [](TypeId t) { return t == TypeId::kInteger || t == TypeId::kBigInt; };
+        if (IsVariableLength(common)) {
           return Status{StatusCode::kBindError, std::string{"cannot apply "} +
                                                     BinaryOpName(binary->op) + " to strings"};
+        }
+        if (is(TypeId::kDate, TypeId::kDate) && binary->op == BinaryOp::kSubtract) {
+          result_type = TypeId::kBigInt;
+        } else if ((left->type == TypeId::kDate && whole(right->type) &&
+                    (binary->op == BinaryOp::kAdd || binary->op == BinaryOp::kSubtract)) ||
+                   (whole(left->type) && right->type == TypeId::kDate &&
+                    binary->op == BinaryOp::kAdd)) {
+          result_type = TypeId::kDate;
+        } else if ((IsNumeric(left->type) || left->type == TypeId::kInvalid) &&
+                   (IsNumeric(right->type) || right->type == TypeId::kInvalid)) {
+          result_type = common == TypeId::kFloat ? TypeId::kDouble : common;
         } else {
-          result_type = common;
+          return Status{StatusCode::kBindError, std::string{"cannot apply "} +
+                                                    BinaryOpName(binary->op) + " to " +
+                                                    TypeName(left->type) + " and " +
+                                                    TypeName(right->type)};
         }
       }
 
@@ -536,6 +988,8 @@ Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
       SLATE_ASSIGN_OR_RETURN(BoundExpr* value, BindExpr(between->value));
       SLATE_ASSIGN_OR_RETURN(BoundExpr* lower, BindExpr(between->lower));
       SLATE_ASSIGN_OR_RETURN(BoundExpr* upper, BindExpr(between->upper));
+      SLATE_RETURN_IF_ERROR(ConvertLiteral(value->type, lower));
+      SLATE_RETURN_IF_ERROR(ConvertLiteral(value->type, upper));
       for (const BoundExpr* bound : {lower, upper}) {
         if (CommonType(value->type, bound->type) == TypeId::kInvalid &&
             value->type != TypeId::kInvalid && bound->type != TypeId::kInvalid) {
@@ -559,6 +1013,7 @@ Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
       items.reserve(in_list->items.size());
       for (const Expr* item : in_list->items) {
         SLATE_ASSIGN_OR_RETURN(BoundExpr* bound_item, BindExpr(item));
+        SLATE_RETURN_IF_ERROR(ConvertLiteral(value->type, bound_item));
         if (CommonType(value->type, bound_item->type) == TypeId::kInvalid &&
             value->type != TypeId::kInvalid && bound_item->type != TypeId::kInvalid) {
           return Status{StatusCode::kBindError, std::string{"IN list cannot compare "} +
@@ -636,17 +1091,22 @@ Result<BoundExpr*> Binder::BindExpr(const Expr* expr) {
 Result<std::unique_ptr<LogicalOp>> Binder::BindFrom(const TableRef* ref) {
   if (ref->type == NodeType::kTableRef) {
     const auto* base = static_cast<const BaseTableRef*>(ref);
-    SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(base->table));
-
     const std::string name{base->alias.empty() ? base->table : base->alias};
-    // Two entries with the same visible name make every unqualified reference
-    // ambiguous and every qualified one arbitrary.
-    for (const ScopeEntry& entry : scope_) {
-      if (IEquals(entry.name, name)) {
-        return Status{StatusCode::kBindError,
-                      "table name '" + name + "' appears twice; use an alias"};
-      }
+
+    // A WITH entry hides a real table of the same name. The latest one wins, and
+    // its own query sees only those before it.
+    for (size_t i = common_tables_.size(); i-- > 0;) {
+      const CommonTable* common = common_tables_[i];
+      if (!IEquals(common->name, base->table)) continue;
+      std::vector<const CommonTable*> all = common_tables_;
+      common_tables_.resize(i);
+      auto derived = BindDerived(common->query, name, common->columns, Nested::kIsolated);
+      common_tables_ = std::move(all);
+      return derived;
     }
+
+    SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(base->table));
+    SLATE_RETURN_IF_ERROR(CheckNameIsFree(name));
 
     auto get = std::make_unique<LogicalGet>();
     get->table = table;
@@ -659,6 +1119,12 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindFrom(const TableRef* ref) {
     entry.column_offset = static_cast<column_id_t>(ScopeWidth());
     scope_.push_back(entry);
     return std::unique_ptr<LogicalOp>{std::move(get)};
+  }
+
+  if (ref->type == NodeType::kSubqueryRef) {
+    const auto* subquery = static_cast<const SubqueryRef*>(ref);
+    return BindDerived(subquery->query, std::string{subquery->alias}, subquery->columns,
+                       Nested::kDerived);
   }
 
   const auto* join = static_cast<const JoinRef*>(ref);
@@ -735,20 +1201,12 @@ void Binder::CollectEqualities(const Expr* predicate, TableInfo* table,
   if (binary->op != BinaryOp::kEquals) return;
 
   // `column = value` or `value = column`; equality is symmetric.
-  const Expr* column_side = binary->left;
-  const Expr* value_side = binary->right;
-  if (column_side->type != NodeType::kColumnRef) {
-    std::swap(column_side, value_side);
-  }
-  if (column_side->type != NodeType::kColumnRef) return;
-  // The value must not itself reference a column, or it varies per row and
-  // cannot be a lookup key.
-  if (value_side->type == NodeType::kColumnRef) return;
-
-  const auto* column = static_cast<const ColumnRefExpr*>(column_side);
-  auto index = table->schema.ColumnIndex(column->column);
-  if (!index.ok()) return;
-  out->emplace(index.value(), value_side);
+  const auto left = OwnColumn(binary->left, table);
+  const auto right = OwnColumn(binary->right, table);
+  // The value must not itself be one of this table's columns, or it varies per
+  // row and cannot be a lookup key.
+  if (left.has_value() == right.has_value()) return;
+  out->emplace(left.has_value() ? *left : *right, left.has_value() ? binary->right : binary->left);
 }
 
 void Binder::CollectRanges(const Expr* predicate, TableInfo* table,
@@ -759,11 +1217,9 @@ void Binder::CollectRanges(const Expr* predicate, TableInfo* table,
   // because it is how people actually write ranges.
   if (predicate->type == NodeType::kBetween) {
     const auto* between = static_cast<const BetweenExpr*>(predicate);
-    if (between->negated || between->value->type != NodeType::kColumnRef) return;
-    const auto* column = static_cast<const ColumnRefExpr*>(between->value);
-    auto index = table->schema.ColumnIndex(column->column);
-    if (!index.ok()) return;
-    ColumnRange& range = (*out)[index.value()];
+    const auto column = OwnColumn(between->value, table);
+    if (between->negated || !column.has_value()) return;
+    ColumnRange& range = (*out)[*column];
     range.lower = RangeBound{between->lower, true};
     range.upper = RangeBound{between->upper, true};
     return;
@@ -779,11 +1235,12 @@ void Binder::CollectRanges(const Expr* predicate, TableInfo* table,
   }
 
   BinaryOp op = binary->op;
-  const Expr* column_side = binary->left;
-  const Expr* value_side = binary->right;
-  if (column_side->type != NodeType::kColumnRef) {
+  const auto left = OwnColumn(binary->left, table);
+  const auto right = OwnColumn(binary->right, table);
+  if (left.has_value() == right.has_value()) return;
+  const Expr* value_side = left.has_value() ? binary->right : binary->left;
+  if (!left.has_value()) {
     // `5 < x` is `x > 5`: flipping the operands flips the operator.
-    std::swap(column_side, value_side);
     switch (op) {
       case BinaryOp::kLess:         op = BinaryOp::kGreater; break;
       case BinaryOp::kLessEqual:    op = BinaryOp::kGreaterEqual; break;
@@ -792,14 +1249,15 @@ void Binder::CollectRanges(const Expr* predicate, TableInfo* table,
       default: return;
     }
   }
-  if (column_side->type != NodeType::kColumnRef) return;
-  if (value_side->type == NodeType::kColumnRef) return;
+  switch (op) {
+    case BinaryOp::kLess:
+    case BinaryOp::kLessEqual:
+    case BinaryOp::kGreater:
+    case BinaryOp::kGreaterEqual: break;
+    default: return;
+  }
 
-  const auto* column = static_cast<const ColumnRefExpr*>(column_side);
-  auto index = table->schema.ColumnIndex(column->column);
-  if (!index.ok()) return;
-
-  ColumnRange& range = (*out)[index.value()];
+  ColumnRange& range = (*out)[left.has_value() ? *left : *right];
   switch (op) {
     case BinaryOp::kGreater:      range.lower = RangeBound{value_side, false}; break;
     case BinaryOp::kGreaterEqual: range.lower = RangeBound{value_side, true}; break;
@@ -925,13 +1383,22 @@ void Binder::CollectBoundColumns(const BoundExpr* expr, std::set<column_id_t>* o
       CollectBoundColumns(case_expr->else_result, out);
       return;
     }
+    case BoundExprType::kFunction:
+      for (const BoundExpr* argument : static_cast<const BoundFunction*>(expr)->arguments) {
+        CollectBoundColumns(argument, out);
+      }
+      return;
     case BoundExprType::kSubquery:
-      // The left side of IN belongs to this query; the subquery's own plan does
-      // not read this table's columns through this scan.
+      // The left side of IN belongs to this query, and so does whatever the
+      // subquery reads from its row.
       CollectBoundColumns(static_cast<const BoundSubquery*>(expr)->value, out);
+      for (const BoundExpr* outer : static_cast<const BoundSubquery*>(expr)->outer_values) {
+        CollectBoundColumns(outer, out);
+      }
       return;
     case BoundExprType::kConstant:
     case BoundExprType::kParameter:
+    case BoundExprType::kOuterRef:
     case BoundExprType::kAggregateRef:
       // An aggregate REFERENCE reads the aggregate's output, not a column. The
       // aggregate's inputs are collected separately, from the plan node.
@@ -993,6 +1460,9 @@ void Binder::CollectReferencedColumns(const Expr* expr, TableInfo* table,
       CollectReferencedColumns(case_expr->else_result, table, out);
       return;
     }
+    case NodeType::kCast:
+      CollectReferencedColumns(static_cast<const CastExpr*>(expr)->operand, table, out);
+      return;
     case NodeType::kFunctionCall: {
       const auto* call = static_cast<const FunctionCallExpr*>(expr);
       if (call->star) {
@@ -1048,6 +1518,12 @@ std::unique_ptr<LogicalOp> Binder::TryIndexScan(TableInfo* table, const Expr* pr
         failed = true;
         break;
       }
+      // `id = other + 1` has no single key to look up. Stop the prefix here.
+      if (!IsRowIndependent(bound.value()) ||
+          !ConvertLiteral(table->schema.column(index->key_columns[prefix]).type, bound.value())
+               .ok()) {
+        break;
+      }
       key_values.push_back(bound.value());
       ++prefix;
     }
@@ -1061,17 +1537,22 @@ std::unique_ptr<LogicalOp> Binder::TryIndexScan(TableInfo* table, const Expr* pr
     if (prefix < index->key_columns.size()) {
       auto range = ranges.find(index->key_columns[prefix]);
       if (range != ranges.end()) {
+        const TypeId type = table->schema.column(index->key_columns[prefix]).type;
         if (range->second.lower.value != nullptr) {
           auto bound = BindExpr(range->second.lower.value);
           if (!bound.ok()) continue;
-          scan->lower = bound.value();
-          scan->lower_inclusive = range->second.lower.inclusive;
+          if (IsRowIndependent(bound.value()) && ConvertLiteral(type, bound.value()).ok()) {
+            scan->lower = bound.value();
+            scan->lower_inclusive = range->second.lower.inclusive;
+          }
         }
         if (range->second.upper.value != nullptr) {
           auto bound = BindExpr(range->second.upper.value);
           if (!bound.ok()) continue;
-          scan->upper = bound.value();
-          scan->upper_inclusive = range->second.upper.inclusive;
+          if (IsRowIndependent(bound.value()) && ConvertLiteral(type, bound.value()).ok()) {
+            scan->upper = bound.value();
+            scan->upper_inclusive = range->second.upper.inclusive;
+          }
         }
       }
     }
@@ -1155,9 +1636,76 @@ void Binder::ExtractJoinKeys(const BoundExpr* condition, size_t left_width,
 }
 
 Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
+  if (StackIsLow()) return Status{StatusCode::kBindError, "the statement is nested too deeply"};
+  const size_t visible = common_tables_.size();
+  for (const CommonTable& table : stmt->with) {
+    for (size_t i = visible; i < common_tables_.size(); ++i) {
+      if (IEquals(common_tables_[i]->name, table.name)) {
+        return Status{StatusCode::kBindError,
+                      "WITH defines '" + std::string{table.name} + "' twice"};
+      }
+    }
+    common_tables_.push_back(&table);
+  }
+  auto plan = stmt->set_op != SetOp::kNone ? BindSetOperation(stmt) : BindPlainSelect(stmt);
+  common_tables_.resize(visible);
+  return plan;
+}
+
+Result<std::unique_ptr<LogicalOp>> Binder::BindSetOperation(const SelectStmt* stmt) {
+  auto node = std::make_unique<LogicalSetOp>();
+  node->op = stmt->set_op;
+  node->all = stmt->set_all;
+
+  std::vector<Column> left;
+  std::vector<Column> right;
+  SLATE_ASSIGN_OR_RETURN(auto left_plan, BindNested(stmt->left, Nested::kDerived, &left));
+  SLATE_ASSIGN_OR_RETURN(auto right_plan, BindNested(stmt->right, Nested::kDerived, &right));
+  const std::string name = SetOpName(stmt->set_op);
+  if (left.size() != right.size()) {
+    return Status{StatusCode::kBindError, name + " needs the same number of columns on both sides, "
+                                              "not " + std::to_string(left.size()) + " and " +
+                                              std::to_string(right.size())};
+  }
+  for (size_t i = 0; i < left.size(); ++i) {
+    const TypeId type = CommonType(left[i].type, right[i].type);
+    if (type == TypeId::kInvalid &&
+        (left[i].type != TypeId::kInvalid || right[i].type != TypeId::kInvalid)) {
+      return Status{StatusCode::kBindError, name + " cannot combine " + TypeName(left[i].type) +
+                                                " and " + TypeName(right[i].type) +
+                                                " in column " + std::to_string(i + 1)};
+    }
+    left[i].type = type;
+    left[i].nullable = left[i].nullable || right[i].nullable;
+    node->types.push_back(type);
+    node->names.push_back(left[i].name);
+  }
+  node->children.push_back(std::move(left_plan));
+  node->children.push_back(std::move(right_plan));
+  out_->output_names = node->names;
+  output_columns_ = std::move(left);
+  return std::unique_ptr<LogicalOp>{std::move(node)};
+}
+
+Result<std::unique_ptr<LogicalOp>> Binder::BindPlainSelect(const SelectStmt* stmt) {
   std::unique_ptr<LogicalOp> plan;
   if (stmt->from != nullptr) {
     SLATE_ASSIGN_OR_RETURN(plan, BindFrom(stmt->from));
+  }
+
+  // Resolved once, before anything reads them: the index choices below must see
+  // the same keys the sort does.
+  std::vector<OrderByItem> order_by(stmt->order_by.begin(), stmt->order_by.end());
+  for (OrderByItem& item : order_by) {
+    SLATE_ASSIGN_OR_RETURN(const Expr* target,
+                           ResolveOutputReference(item.expr, stmt, /*columns_first=*/false));
+    item.expr = const_cast<Expr*>(target);
+  }
+  std::vector<const Expr*> group_by;
+  for (const Expr* key : stmt->group_by) {
+    SLATE_ASSIGN_OR_RETURN(const Expr* target,
+                           ResolveOutputReference(key, stmt, /*columns_first=*/true));
+    group_by.push_back(target);
   }
 
   if (stmt->where != nullptr) {
@@ -1195,8 +1743,8 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
   // only when a LIMIT is present, where the saving is unambiguous: the scan
   // stops after N rows instead of sorting the table to find them.
   if (plan != nullptr && plan->kind == LogicalOpType::kGet && scope_.size() == 1 &&
-      !stmt->order_by.empty() && stmt->limit != nullptr) {
-    if (auto ordered = TryOrderedIndexScan(scope_[0].table, stmt->order_by)) {
+      !order_by.empty() && stmt->limit != nullptr) {
+    if (auto ordered = TryOrderedIndexScan(scope_[0].table, order_by)) {
       plan = std::move(ordered);
     }
   }
@@ -1218,7 +1766,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
 
     // Grouping keys are bound BEFORE aggregate_ is set, because a key is an
     // ordinary column reference rather than an aggregate.
-    for (const Expr* key : stmt->group_by) {
+    for (const Expr* key : group_by) {
       if (ContainsAggregate(key)) {
         return Status{StatusCode::kBindError, "GROUP BY cannot contain an aggregate"};
       }
@@ -1261,7 +1809,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
   // SELECT list does not, which is legal SQL and requires the value to survive
   // the projection.
   std::vector<LogicalSort::SortKey> sort_keys;
-  for (const OrderByItem& item : stmt->order_by) {
+  for (const OrderByItem& item : order_by) {
     SLATE_ASSIGN_OR_RETURN(BoundExpr* key, BindExpr(item.expr));
     sort_keys.push_back(LogicalSort::SortKey{key, item.descending});
   }
@@ -1320,6 +1868,11 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
       }
     }
     if (position == projection->expressions.size()) {
+      // The extra column would take part in DISTINCT and let duplicates through.
+      if (stmt->distinct) {
+        return Status{StatusCode::kBindError,
+                      "with SELECT DISTINCT, ORDER BY must use columns from the select list"};
+      }
       projection->expressions.push_back(key.expr);
       projection->names.push_back("__sort" + std::to_string(position));
     }
@@ -1386,11 +1939,18 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
         CollectReferencedColumns(item.expr, scan->table, &needed);
       }
       CollectReferencedColumns(stmt->where, scan->table, &needed);
-      for (const OrderByItem& item : stmt->order_by) {
+      // And from the bound select list, which alone knows what its subqueries read
+      // from this row. Above an aggregate its columns are slots, not columns.
+      if (!has_aggregate) {
+        for (const BoundExpr* bound : projection->expressions) {
+          CollectBoundColumns(bound, &needed);
+        }
+      }
+      for (const OrderByItem& item : order_by) {
         CollectReferencedColumns(item.expr, scan->table, &needed);
       }
       CollectReferencedColumns(stmt->having, scan->table, &needed);
-      for (const Expr* key : stmt->group_by) {
+      for (const Expr* key : group_by) {
         CollectReferencedColumns(key, scan->table, &needed);
       }
 
@@ -1416,6 +1976,11 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
   if (plan != nullptr) projection->children.push_back(std::move(plan));
   out_->output_names.assign(projection->names.begin(),
                             projection->names.begin() + static_cast<long>(visible_columns));
+  std::vector<Column> output;
+  for (size_t i = 0; i < visible_columns; ++i) {
+    output.push_back(Column{projection->names[i], projection->expressions[i]->type, 0,
+                            projection->expressions[i]->nullable, std::nullopt});
+  }
   plan = std::move(projection);
 
   if (stmt->distinct) {
@@ -1430,7 +1995,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
     // BLOCKING operator -- it buffers every input row before emitting the first
     // -- so eliminating it turns `ORDER BY id LIMIT 10` from "read and sort the
     // whole table" into "read ten rows".
-    if (!SortIsRedundant(plan.get(), stmt->order_by)) {
+    if (!SortIsRedundant(plan.get(), order_by)) {
       auto sort = std::make_unique<LogicalSort>();
       sort->keys = rewritten_keys;
       sort->children.push_back(std::move(plan));
@@ -1451,11 +2016,12 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindSelect(const SelectStmt* stmt) {
     limit->children.push_back(std::move(plan));
     plan = std::move(limit);
   }
+  output_columns_ = std::move(output);
   return plan;
 }
 
 Result<std::unique_ptr<LogicalOp>> Binder::BindInsert(const InsertStmt* stmt) {
-  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(stmt->table));
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveWritableTable(stmt->table));
 
   const Schema& schema = table->schema;
   const auto column_count = static_cast<column_id_t>(schema.column_count());
@@ -1489,31 +2055,32 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindInsert(const InsertStmt* stmt) {
     // subquery: its names resolve against its own FROM clause, not the target
     // table's. Without that, `INSERT INTO t SELECT id FROM t` would be
     // ambiguous about which `id` it means.
-    std::vector<ScopeEntry> outer_scope;
-    outer_scope.swap(scope_);
-    auto source = BindSelect(stmt->source);
-    scope_.swap(outer_scope);
-    SLATE_RETURN_IF_ERROR(source.status());
+    std::vector<Column> produced;
+    SLATE_ASSIGN_OR_RETURN(auto source, BindNested(stmt->source, Nested::kIsolated, &produced));
 
     // Arity is checked at bind time rather than discovered mid-insert, when
     // half the rows would already be written.
-    const LogicalOp* cursor = source.value().get();
-    while (cursor != nullptr && cursor->kind != LogicalOpType::kProjection) {
-      cursor = cursor->children.empty() ? nullptr : cursor->children[0].get();
+    if (produced.size() != targets.size()) {
+      return Status{StatusCode::kBindError,
+                    "the SELECT produces " + std::to_string(produced.size()) +
+                        " column(s) but " + std::to_string(targets.size()) + " were specified"};
     }
-    if (cursor != nullptr) {
-      const auto* projection = static_cast<const LogicalProjection*>(cursor);
-      const size_t produced = projection->visible_columns == 0
-                                  ? projection->expressions.size()
-                                  : projection->visible_columns;
-      if (produced != targets.size()) {
+    for (size_t i = 0; i < produced.size(); ++i) {
+      const Column& column = schema.column(targets[i]);
+      if (!IsAssignable(produced[i].type, column.type)) {
         return Status{StatusCode::kBindError,
-                      "the SELECT produces " + std::to_string(produced) +
-                          " column(s) but " + std::to_string(targets.size()) +
-                          " were specified"};
+                      "cannot store " + std::string{TypeName(produced[i].type)} + " in column '" +
+                          column.name + "' of type " + TypeName(column.type)};
       }
     }
-    insert->children.push_back(std::move(source).value());
+    for (const Column& column : schema.columns()) {
+      SLATE_ASSIGN_OR_RETURN(const Value value,
+                             column.default_text.has_value()
+                                 ? ParseValue(*column.default_text, column.type)
+                                 : Result<Value>{Value::Null(column.type)});
+      insert->defaults.push_back(value);
+    }
+    insert->children.push_back(std::move(source));
     return std::unique_ptr<LogicalOp>{std::move(insert)};
   }
 
@@ -1524,14 +2091,12 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindInsert(const InsertStmt* stmt) {
                         std::to_string(targets.size()) + " columns were specified"};
     }
     // Build a full-width row so the executor never has to consult the column
-    // list again. Unmentioned columns become NULL here, which the NOT NULL
-    // check below then catches.
+    // list again. Unmentioned columns get their DEFAULT, or NULL if they may.
     std::vector<BoundExpr*> values(column_count, nullptr);
     for (size_t i = 0; i < row.size(); ++i) {
       SLATE_ASSIGN_OR_RETURN(BoundExpr* value, BindExpr(row[i]));
       const Column& column = schema.column(targets[i]);
-      if (CommonType(column.type, value->type) == TypeId::kInvalid &&
-          value->type != TypeId::kInvalid) {
+      if (!IsAssignable(value->type, column.type)) {
         return Status{StatusCode::kBindError, "cannot store " + std::string{TypeName(value->type)} +
                                                   " in column '" + column.name + "' of type " +
                                                   TypeName(column.type)};
@@ -1540,13 +2105,17 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindInsert(const InsertStmt* stmt) {
     }
     for (column_id_t i = 0; i < column_count; ++i) {
       if (values[i] != nullptr) continue;
-      if (!schema.column(i).nullable) {
+      const Column& column = schema.column(i);
+      auto* constant = Make<BoundConstant>(BoundExprType::kConstant, column.type);
+      if (column.default_text.has_value()) {
+        SLATE_ASSIGN_OR_RETURN(constant->value, ParseValue(*column.default_text, column.type));
+      } else if (!column.nullable) {
         return Status{StatusCode::kBindError,
-                      "column '" + schema.column(i).name + "' is NOT NULL and has no value"};
+                      "column '" + column.name + "' is NOT NULL and has no value"};
+      } else {
+        constant->value = Value::Null(column.type);
       }
-      auto* null = Make<BoundConstant>(BoundExprType::kConstant, schema.column(i).type);
-      null->value = Value::Null(schema.column(i).type);
-      values[i] = null;
+      values[i] = constant;
     }
     insert->rows.push_back(std::move(values));
   }
@@ -1554,7 +2123,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindInsert(const InsertStmt* stmt) {
 }
 
 Result<std::unique_ptr<LogicalOp>> Binder::BindUpdate(const UpdateStmt* stmt) {
-  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(stmt->table));
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveWritableTable(stmt->table));
 
   auto get = std::make_unique<LogicalGet>();
   get->table = table;
@@ -1563,6 +2132,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindUpdate(const UpdateStmt* stmt) {
   std::unique_ptr<LogicalOp> plan = std::move(get);
 
   if (stmt->where != nullptr) {
+    if (auto index_scan = TryIndexScan(table, stmt->where)) plan = std::move(index_scan);
     SLATE_ASSIGN_OR_RETURN(BoundExpr* predicate, BindExpr(stmt->where));
     if (predicate->type != TypeId::kBoolean && predicate->type != TypeId::kInvalid) {
       return Status{StatusCode::kBindError, "WHERE requires BOOLEAN"};
@@ -1587,8 +2157,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindUpdate(const UpdateStmt* stmt) {
     }
     SLATE_ASSIGN_OR_RETURN(BoundExpr* value, BindExpr(assignment.value));
     const Column& column = table->schema.column(index.value());
-    if (CommonType(column.type, value->type) == TypeId::kInvalid &&
-        value->type != TypeId::kInvalid) {
+    if (!IsAssignable(value->type, column.type)) {
       return Status{StatusCode::kBindError, "cannot store " + std::string{TypeName(value->type)} +
                                                 " in column '" + column.name + "'"};
     }
@@ -1604,7 +2173,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindUpdate(const UpdateStmt* stmt) {
 }
 
 Result<std::unique_ptr<LogicalOp>> Binder::BindDelete(const DeleteStmt* stmt) {
-  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(stmt->table));
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveWritableTable(stmt->table));
 
   auto get = std::make_unique<LogicalGet>();
   get->table = table;
@@ -1613,6 +2182,7 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindDelete(const DeleteStmt* stmt) {
   std::unique_ptr<LogicalOp> plan = std::move(get);
 
   if (stmt->where != nullptr) {
+    if (auto index_scan = TryIndexScan(table, stmt->where)) plan = std::move(index_scan);
     SLATE_ASSIGN_OR_RETURN(BoundExpr* predicate, BindExpr(stmt->where));
     if (predicate->type != TypeId::kBoolean && predicate->type != TypeId::kInvalid) {
       return Status{StatusCode::kBindError, "WHERE requires BOOLEAN"};
@@ -1629,8 +2199,28 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindDelete(const DeleteStmt* stmt) {
   return std::unique_ptr<LogicalOp>{std::move(remove)};
 }
 
+Result<const BoundExpr*> Binder::BindDefault(const ColumnDef& def) {
+  SLATE_ASSIGN_OR_RETURN(BoundExpr* bound, BindExpr(def.default_value));
+  if (bound->kind == BoundExprType::kParameter || !IsRowIndependent(bound)) {
+    return Status{StatusCode::kBindError,
+                  "the DEFAULT of column '" + std::string{def.name} + "' must be a constant"};
+  }
+  if (!IsAssignable(bound->type, def.type)) {
+    return Status{StatusCode::kBindError, "the DEFAULT of column '" + std::string{def.name} +
+                                              "' is " + TypeName(bound->type) + ", not " +
+                                              TypeName(def.type)};
+  }
+  return static_cast<const BoundExpr*>(bound);
+}
+
 Result<std::unique_ptr<LogicalOp>> Binder::BindCreateTable(const CreateTableStmt* stmt) {
+  auto create = std::make_unique<LogicalCreateTable>();
+  create->table = std::string{stmt->table};
   if (catalog_->GetTable(stmt->table) != nullptr) {
+    if (stmt->if_not_exists) {
+      create->already_exists = true;
+      return std::unique_ptr<LogicalOp>{std::move(create)};
+    }
     return Status{StatusCode::kBindError, "table '" + std::string{stmt->table} +
                                               "' already exists"};
   }
@@ -1641,43 +2231,193 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindCreateTable(const CreateTableStmt
     column.name = std::string{def.name};
     column.type = def.type;
     column.max_length = def.length;
-    column.nullable = def.nullable;
+    column.nullable = def.nullable && !def.primary_key;
     columns.push_back(std::move(column));
-  }
-  // Table-level PRIMARY KEY (a, b) makes those columns NOT NULL, matching what
-  // a column-level PRIMARY KEY already does.
-  for (std::string_view name : stmt->primary_key) {
-    auto it = std::find_if(columns.begin(), columns.end(),
-                           [&](const Column& c) { return IEquals(c.name, name); });
-    if (it == columns.end()) {
-      return Status{StatusCode::kBindError,
-                    "PRIMARY KEY names unknown column '" + std::string{name} + "'"};
+    const BoundExpr* default_value = nullptr;
+    if (def.default_value != nullptr) {
+      SLATE_ASSIGN_OR_RETURN(default_value, BindDefault(def));
     }
-    it->nullable = false;
+    create->defaults.push_back(default_value);
   }
 
   // Schema::Create rejects duplicate names and invalid types, so the binder
   // does not repeat those checks.
-  SLATE_ASSIGN_OR_RETURN(Schema schema, Schema::Create(std::move(columns)));
-  auto create = std::make_unique<LogicalCreateTable>();
-  create->table = std::string{stmt->table};
-  create->schema = std::move(schema);
+  const auto add_key = [&](std::vector<column_id_t> key, bool primary) {
+    for (LogicalCreateTable::Key& existing : create->keys) {
+      if (existing.columns == key) {   // PRIMARY KEY UNIQUE: one index does for both
+        existing.primary = existing.primary || primary;
+        return;
+      }
+    }
+    create->keys.push_back(LogicalCreateTable::Key{{}, std::move(key), primary});
+  };
+  const auto resolve = [&](std::span<const std::string_view> names, const char* what,
+                           bool primary) -> Status {
+    std::vector<column_id_t> key;
+    for (std::string_view name : names) {
+      auto it = std::find_if(columns.begin(), columns.end(),
+                             [&](const Column& c) { return IEquals(c.name, name); });
+      if (it == columns.end()) {
+        return Status{StatusCode::kBindError, std::string{what} + " names unknown column '" +
+                                                  std::string{name} + "'"};
+      }
+      const auto id = static_cast<column_id_t>(it - columns.begin());
+      if (std::find(key.begin(), key.end(), id) != key.end()) {
+        return Status{StatusCode::kBindError, std::string{what} + " names column '" +
+                                                  std::string{name} + "' twice"};
+      }
+      key.push_back(id);
+      if (primary) it->nullable = false;
+    }
+    add_key(std::move(key), primary);
+    return Status::Ok();
+  };
+
+  bool has_primary = !stmt->primary_key.empty();
+  if (has_primary) SLATE_RETURN_IF_ERROR(resolve(stmt->primary_key, "PRIMARY KEY", true));
+  for (size_t i = 0; i < stmt->columns.size(); ++i) {
+    const ColumnDef& def = stmt->columns[i];
+    if (def.primary_key) {
+      if (has_primary) {
+        return Status{StatusCode::kBindError,
+                      "a table has only one PRIMARY KEY; for several columns write "
+                      "PRIMARY KEY (a, b)"};
+      }
+      has_primary = true;
+      add_key({static_cast<column_id_t>(i)}, true);
+    }
+    if (def.unique) add_key({static_cast<column_id_t>(i)}, false);
+  }
+  for (const auto& key : stmt->unique_keys) {
+    SLATE_RETURN_IF_ERROR(resolve(key, "UNIQUE", false));
+  }
+
+  // Index names are shared by the whole database, so step around any taken.
+  std::set<std::string> chosen;
+  for (LogicalCreateTable::Key& key : create->keys) {
+    std::string base = create->table;
+    if (!key.primary) {
+      for (const column_id_t column : key.columns) base += "_" + columns[column].name;
+    }
+    base += key.primary ? "_pkey" : "_key";
+    key.index = base;
+    for (int n = 1; catalog_->GetIndex(key.index) != nullptr || chosen.count(key.index) != 0;
+         ++n) {
+      key.index = base + std::to_string(n);
+    }
+    chosen.insert(key.index);
+  }
+
+  SLATE_ASSIGN_OR_RETURN(create->schema, Schema::Create(std::move(columns)));
   return std::unique_ptr<LogicalOp>{std::move(create)};
 }
 
 Result<std::unique_ptr<LogicalOp>> Binder::BindDropTable(const DropTableStmt* stmt) {
-  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(stmt->table));
   auto drop = std::make_unique<LogicalDropTable>();
+  if (stmt->if_exists && catalog_->GetTable(stmt->table) == nullptr) {
+    return std::unique_ptr<LogicalOp>{std::move(drop)};
+  }
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveWritableTable(stmt->table));
   drop->table = table->name;
   return std::unique_ptr<LogicalOp>{std::move(drop)};
 }
 
+Result<std::unique_ptr<LogicalOp>> Binder::BindAlterTable(const AlterTableStmt* stmt) {
+  const auto error = [](std::string message) {
+    return Status{StatusCode::kBindError, std::move(message)};
+  };
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveWritableTable(stmt->table));
+  auto alter = std::make_unique<LogicalAlterTable>();
+  alter->table = table;
+  alter->action = stmt->action;
+
+  if (stmt->action == AlterAction::kRenameTable) {
+    alter->new_name = std::string{stmt->new_name};
+    const TableInfo* taken = catalog_->GetTable(stmt->new_name);
+    if (taken != nullptr && taken != table) {   // changing only its case is fine
+      return error("table '" + alter->new_name + "' already exists");
+    }
+    return std::unique_ptr<LogicalOp>{std::move(alter)};
+  }
+
+  std::vector<Column> columns(table->schema.columns().begin(), table->schema.columns().end());
+  column_id_t target = 0;
+  if (stmt->action != AlterAction::kAddColumn) {
+    auto found = table->schema.ColumnIndex(stmt->old_name);
+    if (!found.ok()) return error("no such column: " + std::string{stmt->old_name});
+    target = found.value();
+  }
+  switch (stmt->action) {
+    case AlterAction::kAddColumn: {
+      const ColumnDef& def = stmt->column;
+      if (def.primary_key) return error("a PRIMARY KEY cannot be added to an existing table");
+      if (def.unique) {
+        return error("ADD COLUMN does not take UNIQUE; add the column, then CREATE UNIQUE INDEX");
+      }
+      Column column;
+      column.name = std::string{def.name};
+      column.type = def.type;
+      column.max_length = def.length;
+      column.nullable = def.nullable;
+      columns.push_back(std::move(column));
+      if (def.default_value != nullptr) {
+        SLATE_ASSIGN_OR_RETURN(alter->default_value, BindDefault(def));
+      }
+      break;
+    }
+    case AlterAction::kDropColumn:
+      if (columns.size() == 1) return error("a table needs at least one column");
+      for (const IndexInfo* index : catalog_->GetTableIndexes(table->oid)) {
+        if (std::find(index->key_columns.begin(), index->key_columns.end(), target) ==
+            index->key_columns.end()) {
+          continue;
+        }
+        return error("column '" + columns[target].name + "' is used by " +
+                     (index->is_primary ? "the PRIMARY KEY"
+                                        : "index '" + index->name + "'; drop that first"));
+      }
+      alter->dropped = target;
+      columns.erase(columns.begin() + target);
+      break;
+    case AlterAction::kRenameColumn:
+      columns[target].name = std::string{stmt->new_name};
+      break;
+    case AlterAction::kRenameTable: break;
+  }
+  // Rejects a name that is already taken.
+  SLATE_ASSIGN_OR_RETURN(alter->schema, Schema::Create(std::move(columns)));
+  return std::unique_ptr<LogicalOp>{std::move(alter)};
+}
+
+Result<std::unique_ptr<LogicalOp>> Binder::BindDropIndex(const DropIndexStmt* stmt) {
+  auto drop = std::make_unique<LogicalDropIndex>();
+  const IndexInfo* index = catalog_->GetIndex(stmt->index);
+  if (index == nullptr) {
+    if (stmt->if_exists) return std::unique_ptr<LogicalOp>{std::move(drop)};
+    return Status{StatusCode::kBindError, "no such index: " + std::string{stmt->index}};
+  }
+  if (index->is_primary) {
+    return Status{StatusCode::kBindError,
+                  "index '" + index->name + "' enforces a PRIMARY KEY and cannot be dropped"};
+  }
+  out_->tables_written.insert(index->table_oid);
+  drop->index = index->name;
+  return std::unique_ptr<LogicalOp>{std::move(drop)};
+}
+
 Result<std::unique_ptr<LogicalOp>> Binder::BindCreateIndex(const CreateIndexStmt* stmt) {
-  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveTable(stmt->table));
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table, ResolveWritableTable(stmt->table));
   auto create = std::make_unique<LogicalCreateIndex>();
   create->index = std::string{stmt->index};
   create->table = table;
   create->unique = stmt->unique;
+  if (catalog_->GetIndex(stmt->index) != nullptr) {
+    if (!stmt->if_not_exists) {
+      return Status{StatusCode::kAlreadyExists,
+                    "index '" + create->index + "' already exists"};
+    }
+    create->already_exists = true;
+  }
   for (std::string_view name : stmt->columns) {
     auto index = table->schema.ColumnIndex(name);
     if (!index.ok()) {
@@ -1703,9 +2443,15 @@ Result<std::unique_ptr<LogicalOp>> Binder::BindStatement(const Statement* statem
     case NodeType::kDeleteStmt:      return BindDelete(static_cast<const DeleteStmt*>(statement));
     case NodeType::kCreateTableStmt: return BindCreateTable(static_cast<const CreateTableStmt*>(statement));
     case NodeType::kDropTableStmt:   return BindDropTable(static_cast<const DropTableStmt*>(statement));
+    case NodeType::kDropIndexStmt:   return BindDropIndex(static_cast<const DropIndexStmt*>(statement));
+    case NodeType::kAlterTableStmt:  return BindAlterTable(static_cast<const AlterTableStmt*>(statement));
     case NodeType::kCreateIndexStmt: return BindCreateIndex(static_cast<const CreateIndexStmt*>(statement));
     case NodeType::kTransactionStmt: return BindTransaction(static_cast<const TransactionStmt*>(statement));
     case NodeType::kExplainStmt:
+      if (static_cast<const ExplainStmt*>(statement)->analyze) {
+        return Status{StatusCode::kBindError, "EXPLAIN ANALYZE is not supported; use EXPLAIN"};
+      }
+      out_->explain = true;
       return BindStatement(static_cast<const ExplainStmt*>(statement)->statement);
     default:
       return Status{StatusCode::kBindError, "unsupported statement"};

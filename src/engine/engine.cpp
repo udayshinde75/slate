@@ -2,6 +2,7 @@
 
 #include "../common/macros.h"
 #include "../index/b_plus_tree.h"
+#include "../storage/page/slotted_page.h"
 
 #include <algorithm>
 
@@ -30,17 +31,27 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
   wal += ".wal";
   SLATE_ASSIGN_OR_RETURN(engine->log_, LogManager::Open(wal, lopts));
 
+  // A log that ends before the last checkpoint is not this database's: the file
+  // was deleted, or left behind when the database was copied.
+  const lsn_t checkpoint = engine->disk_->header().last_checkpoint_lsn;
+  if (checkpoint != kInvalidLsn && engine->log_->next_lsn() < checkpoint) {
+    if (!clean) {
+      return Status::Corruption("the database was not closed properly, and its log " +
+                                wal.string() + " is missing or out of date");
+    }
+    // After a clean shutdown nothing in it is needed, but LSNs must still go on
+    // from where they were, or recovery would take new changes for old ones.
+    SLATE_RETURN_IF_ERROR(engine->log_->Reset(checkpoint));
+  }
+
   SLATE_ASSIGN_OR_RETURN(engine->pool_,
                          BufferPoolManager::Create(engine->disk_.get(), options.buffer_pool));
   engine->pool_->set_log(engine->log_.get());
 
-  // Redo runs BEFORE the catalog is loaded, and undo AFTER it.
-  //
-  // The catalog lives in ordinary tables, so its own pages may be among those
-  // that need redoing -- loading it first would mean reading pages that recovery
-  // has not yet repaired. Undo, on the other hand, needs it: reversing an index
-  // change means finding the index's current root. Loading it between the two is
-  // safe because catalog writes are never undone, so redo leaves it final.
+  // All of recovery runs BEFORE the catalog is loaded. The catalog lives in
+  // ordinary tables that transactions change like any other, so until redo has
+  // repaired its pages and undo has taken back unfinished DDL, what it says is
+  // not yet true.
   const bool recovering = options.run_recovery && !clean;
   RecoveryManager recovery(engine->log_.get(), engine->pool_.get(), engine->disk_.get());
   recovery.set_index_redo(&BPlusTree::RedoIndexRecord);
@@ -64,21 +75,20 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
     engine->disk_->mutable_header().first_free_page_id = kInvalidPageId;
   }
 
-  SLATE_ASSIGN_OR_RETURN(engine->catalog_,
-                         Catalog::Open(engine->pool_.get(), engine->disk_.get()));
-
-  // Every heap logs from here on, system tables included. Forgetting this on
-  // even one table would make that table silently unrecoverable, so it is done
-  // centrally rather than by each caller. Before undo, which can split an index
-  // root and must log the catalog row recording it.
-  engine->catalog_->AttachLog(engine->log_.get());
-
   if (recovering) {
     SLATE_ASSIGN_OR_RETURN(engine->recovery_.undo, recovery.Undo(engine->recovery_.analysis));
     SLATE_RETURN_IF_ERROR(engine->pool_->FlushAll());
     SLATE_RETURN_IF_ERROR(engine->disk_->Checkpoint());
     engine->recovery_.ran = true;
   }
+
+  SLATE_ASSIGN_OR_RETURN(engine->catalog_,
+                         Catalog::Open(engine->pool_.get(), engine->disk_.get()));
+
+  // Every heap logs from here on, system tables included. Forgetting this on
+  // even one table would make that table silently unrecoverable, so it is done
+  // centrally rather than by each caller.
+  engine->catalog_->AttachLog(engine->log_.get());
 
   // The header's value is only as fresh as the last clean shutdown, and files
   // from before ids were persisted hold a placeholder. Either way the log knows.
@@ -91,22 +101,30 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
     }
     engine->next_txn_id_ = std::max(engine->next_txn_id_, highest + 1);
   }
+  // What the log said is on disk now. Starting afresh keeps the next recovery
+  // from reading all of it again.
+  if (recovering) SLATE_RETURN_IF_ERROR(engine->TrimLog(engine->next_txn_id_));
   engine->opened_ = true;
   return engine;
 }
 
 Status Engine::UndoIndexRecord(const LogRecord& record) {
-  IndexInfo* index = catalog_->GetIndex(record.index_oid);
-  if (index == nullptr) return Status::Ok();   // no such index any more, so no entry either
-
+  // The record names the root page, so this works before there is a catalog, and
+  // for an index whose own creation is about to be undone as well.
+  //
+  {
+    SLATE_ASSIGN_OR_RETURN(auto root, pool_->FetchPageRead(record.index_root, AccessType::kLookup));
+    const PageType type = PageHeader::Decode(root.data()).page_type;
+    if (type != PageType::kBTreeLeaf && type != PageType::kBTreeInternal) {
+      return Status::Corruption("the log names page " + std::to_string(record.index_root) +
+                                " as the root of an index, and it is not one");
+    }
+  }
   // The key arrives already encoded, so the tree never needs its key schema.
-  BPlusTree tree = BPlusTree::Open(pool_.get(), index->root_page_id, KeySchema{});
+  BPlusTree tree = BPlusTree::Open(pool_.get(), record.index_root, KeySchema{});
   // Logged, but outside any transaction: redo must repeat this, and nothing may
   // undo it. The CLR the caller writes is what ties it to the rollback.
-  tree.set_log(log_.get(), index->oid);
-  tree.set_root_changed_handler([catalog = catalog_.get(), oid = index->oid](page_id_t root) {
-    return catalog->UpdateIndexRoot(oid, root);
-  });
+  tree.set_log(log_.get());
 
   if (record.type == LogRecordType::kIndexInsert) {
     auto current = tree.Lookup(record.after_image);
@@ -121,6 +139,49 @@ Status Engine::UndoIndexRecord(const LogRecord& record) {
   }
   const Status restored = tree.Insert(record.before_image, record.rid);
   return restored.code() == StatusCode::kConstraintViolation ? Status::Ok() : restored;
+}
+
+Status Engine::FreeStorage(const std::vector<StorageRef>& storage, lsn_t lsn) {
+  for (const StorageRef& ref : storage) {
+    std::vector<page_id_t> pages;
+    if (ref.is_index) {
+      SLATE_ASSIGN_OR_RETURN(pages,
+                             BPlusTree::Open(pool_.get(), ref.first_page, KeySchema{}).PageIds());
+    } else {
+      for (page_id_t page = ref.first_page; page != kInvalidPageId;) {
+        pages.push_back(page);
+        SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(page, AccessType::kScan));
+        page = ConstSlottedPage{guard.data()}.next_page();
+      }
+    }
+    for (const page_id_t page : pages) SLATE_RETURN_IF_ERROR(pool_->DeletePageAfter(page, lsn));
+  }
+  return Status::Ok();
+}
+
+Status Engine::TrimLog(txn_id_t next_txn_id) {
+  next_txn_id_ = next_txn_id;
+  SLATE_RETURN_IF_ERROR(log_->FlushAll());
+  SLATE_RETURN_IF_ERROR(pool_->ReclaimDeletedPages());
+  SLATE_RETURN_IF_ERROR(pool_->FlushAll());
+  disk_->mutable_header().next_txn_id = next_txn_id_;
+  disk_->mutable_header().last_checkpoint_lsn = log_->next_lsn();
+  SLATE_RETURN_IF_ERROR(disk_->Checkpoint());
+  if (log_->size_bytes() <= kWalHeaderSize) return Status::Ok();
+  return log_->Reset();
+}
+
+void Engine::Fail(Status why) {
+  std::lock_guard lock(failure_latch_);
+  if (failure_.ok()) failure_ = std::move(why);
+}
+
+Status Engine::failure() const {
+  std::lock_guard lock(failure_latch_);
+  if (failure_.ok()) return Status::Ok();
+  return Status{failure_.code(),
+                "the database stopped after an earlier error and must be reopened: " +
+                    std::string{failure_.message()}};
 }
 
 Engine::~Engine() {
@@ -138,10 +199,10 @@ Status Engine::Close() {
   if (closed_) return Status::Ok();
   closed_ = true;
   if (!opened_) return Status::Ok();   // recovery did not finish; nothing to vouch for
-  if (pool_) SLATE_RETURN_IF_ERROR(pool_->FlushAll());
-  if (log_) SLATE_RETURN_IF_ERROR(log_->FlushAll());
+  // Left marked unclean, so that the next open recovers.
+  SLATE_RETURN_IF_ERROR(failure());
   if (disk_) {
-    disk_->mutable_header().next_txn_id = next_txn_id_;
+    SLATE_RETURN_IF_ERROR(TrimLog(next_txn_id_));
     disk_->set_clean_on_close(true);
     SLATE_RETURN_IF_ERROR(disk_->Close());
   }

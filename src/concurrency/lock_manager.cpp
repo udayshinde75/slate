@@ -242,15 +242,14 @@ bool LockManager::DetectAndBreakOnce() {
   const auto victim = FindCycleVictim();
   if (!victim.has_value()) return false;
 
-  Transaction* txn = nullptr;
   {
+    // Held across Abort(): a transaction leaves the registry before it is
+    // destroyed, so this is what keeps the pointer good.
     std::lock_guard lock(registry_latch_);
     auto it = active_txns_.find(*victim);
-    if (it != active_txns_.end()) txn = it->second;
+    if (it == active_txns_.end()) return false;
+    it->second->Abort(AbortReason::kDeadlock);
   }
-  if (txn == nullptr) return false;
-
-  txn->Abort(AbortReason::kDeadlock);
   deadlocks_broken_.fetch_add(1, std::memory_order_relaxed);
 
   // Wake every waiter: the victim must notice it was aborted, and whoever it

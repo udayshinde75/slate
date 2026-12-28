@@ -85,6 +85,14 @@ class RecoveryE2ETest : public ::testing::Test {
     pool_.release();
     log_.release();
     disk_.release();
+    // The leaked handle still has the file locked, as a dead process would not.
+    // Go on with a copy of what is on disk.
+    const fs::path crashed = db_, crashed_wal = wal_;
+    db_ += "-after";
+    wal_ = db_;
+    wal_ += ".wal";
+    fs::copy_file(crashed, db_);
+    fs::copy_file(crashed_wal, wal_);
   }
 
   Tuple Row(int32_t id, const std::string& payload) {

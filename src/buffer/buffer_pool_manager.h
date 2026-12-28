@@ -126,6 +126,14 @@ class BufferPoolManager {
   Status FlushAll();
   Status DeletePage(page_id_t);   // free on disk and drop from cache
 
+  // Frees the page once the record at `lsn`, which says why nothing refers to it
+  // any more, is durable. Freeing writes to disk at once and ahead of the log, so
+  // doing it sooner lets a crash bring back whatever still points at the page
+  // while the page itself is gone.
+  Status DeletePageAfter(page_id_t page, lsn_t lsn);
+  // Frees every such page whose record has since become durable.
+  Status ReclaimDeletedPages();
+
   // Attach the log so evictions can honour the write-ahead rule.
   //
   // LIFETIME: the pool does NOT own the log, and ~BufferPoolManager flushes --
@@ -152,6 +160,14 @@ class BufferPoolManager {
   std::vector<std::unique_ptr<BufferPoolShard>> shards_;
   size_t shard_mask_ = 0;
   size_t num_frames_ = 0;
+
+  LogFlushInterface* log_flush_ = nullptr;
+  struct PendingFree {
+    page_id_t page;
+    lsn_t lsn;
+  };
+  std::mutex pending_latch_;
+  std::vector<PendingFree> pending_frees_;
 };
 
 }  // namespace slate

@@ -13,6 +13,8 @@ namespace {
 
 void PrintExpr(const Expr* expr, std::string* out);
 
+void PrintSelect(const SelectStmt* stmt, std::string* out);
+
 void PrintTableRef(const TableRef* ref, std::string* out) {
   if (ref == nullptr) return;
   if (ref->type == NodeType::kTableRef) {
@@ -22,6 +24,12 @@ void PrintTableRef(const TableRef* ref, std::string* out) {
       *out += " AS ";
       *out += std::string{base->alias};
     }
+    return;
+  }
+  if (ref->type == NodeType::kSubqueryRef) {
+    const auto* subquery = static_cast<const SubqueryRef*>(ref);
+    PrintSelect(subquery->query, out);
+    if (!subquery->alias.empty()) *out += " AS " + std::string{subquery->alias};
     return;
   }
   const auto* join = static_cast<const JoinRef*>(ref);
@@ -150,6 +158,16 @@ void PrintExpr(const Expr* expr, std::string* out) {
       *out += ')';
       break;
     }
+    case NodeType::kCast: {
+      const auto* cast = static_cast<const CastExpr*>(expr);
+      *out += "(cast ";
+      PrintExpr(cast->operand, out);
+      *out += ' ';
+      *out += TypeName(cast->target);
+      if (cast->length > 0) *out += "(" + std::to_string(cast->length) + ")";
+      *out += ')';
+      break;
+    }
     case NodeType::kFunctionCall: {
       const auto* call = static_cast<const FunctionCallExpr*>(expr);
       *out += '(';
@@ -173,6 +191,21 @@ void PrintExpr(const Expr* expr, std::string* out) {
 }
 
 void PrintSelect(const SelectStmt* stmt, std::string* out) {
+  for (const CommonTable& table : stmt->with) {
+    *out += "(with " + std::string{table.name} + ' ';
+    PrintSelect(table.query, out);
+    *out += ") ";
+  }
+  if (stmt->set_op != SetOp::kNone) {
+    *out += '(';
+    *out += SetOpName(stmt->set_op);
+    *out += stmt->set_all ? " ALL " : " ";
+    PrintSelect(stmt->left, out);
+    *out += ' ';
+    PrintSelect(stmt->right, out);
+    *out += ')';
+    return;
+  }
   *out += "(select";
   if (stmt->distinct) *out += " distinct";
   for (const SelectItem& item : stmt->select_list) {
@@ -329,6 +362,16 @@ std::string ToSExpression(const Statement* statement) {
     case NodeType::kDropTableStmt:
       out += "(drop-table ";
       out += std::string{static_cast<const DropTableStmt*>(statement)->table};
+      out += ')';
+      break;
+    case NodeType::kAlterTableStmt:
+      out += "(alter-table ";
+      out += std::string{static_cast<const AlterTableStmt*>(statement)->table};
+      out += ')';
+      break;
+    case NodeType::kDropIndexStmt:
+      out += "(drop-index ";
+      out += std::string{static_cast<const DropIndexStmt*>(statement)->index};
       out += ')';
       break;
     case NodeType::kCreateIndexStmt: {

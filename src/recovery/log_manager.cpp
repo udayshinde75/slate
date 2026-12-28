@@ -27,7 +27,7 @@ Result<std::unique_ptr<LogManager>> LogManager::Open(const std::filesystem::path
   SLATE_ASSIGN_OR_RETURN(uint64_t size, log->file_.Size());
 
   if (!existed || size < kWalHeaderSize) {
-    SLATE_RETURN_IF_ERROR(log->WriteWalHeader());
+    SLATE_RETURN_IF_ERROR(log->WriteWalHeader(&log->file_, 0));
     // The WAL's directory entry needs its own fsync, or the file may not exist
     // after a crash even though its contents were flushed.
     SLATE_RETURN_IF_ERROR(FileHandle::SyncDirectory(
@@ -42,8 +42,8 @@ Result<std::unique_ptr<LogManager>> LogManager::Open(const std::filesystem::path
     if (options.trim_torn_tail) {
       SLATE_ASSIGN_OR_RETURN(size, log->TrimTornTail(size));
     }
-    log->next_lsn_.store(size, std::memory_order_release);
-    log->flushed_lsn_.store(size, std::memory_order_release);
+    log->next_lsn_.store(log->origin_ + size, std::memory_order_release);
+    log->flushed_lsn_.store(log->origin_ + size, std::memory_order_release);
   }
   log->active_base_lsn_ = log->next_lsn_.load(std::memory_order_acquire);
 
@@ -57,15 +57,16 @@ LogManager::~LogManager() {
   if (!closed_) (void)Close();
 }
 
-Status LogManager::WriteWalHeader() {
+Status LogManager::WriteWalHeader(FileHandle* file, lsn_t origin) const {
   std::vector<std::byte> header(kWalHeaderSize, std::byte{0});
   std::memcpy(header.data(), kWalMagic.data(), kWalMagic.size());
   StoreU32(header.data() + 16, 1);                                   // format version
   StoreU32(header.data() + 20, static_cast<uint32_t>(kPageSize));
+  StoreU64(header.data() + 24, origin);
   StoreU32(header.data() + kWalHeaderSize - 4,
            Crc32c(0, header.data(), kWalHeaderSize - 4));
-  SLATE_RETURN_IF_ERROR(file_.WriteAt(0, header));
-  return file_.Sync(options_.sync_mode);
+  SLATE_RETURN_IF_ERROR(file->WriteAt(0, header));
+  return file->Sync(options_.sync_mode);
 }
 
 Status LogManager::ValidateWalHeader(uint64_t file_size) {
@@ -82,12 +83,13 @@ Status LogManager::ValidateWalHeader(uint64_t file_size) {
     return Status::Corruption("WAL was written with a different page size");
   }
   (void)file_size;
+  origin_ = LoadU64(header.data() + 24);   // 0 in a log that was never reset
   return Status::Ok();
 }
 
 Result<uint64_t> LogManager::FindEndOfRecords(uint64_t file_size) const {
-  // In windows rather than one read: this log is never truncated from the front,
-  // so it can be far larger than anything worth holding in memory.
+  // In windows rather than one read: a long transaction can make the log far
+  // larger than anything worth holding in memory.
   constexpr uint64_t kWindow = 2 * uint64_t{LogRecord::kMaxRecordSize};
   std::vector<std::byte> buffer;
   uint64_t end = kWalHeaderSize;
@@ -178,7 +180,7 @@ Status LogManager::FlushLocked(std::unique_lock<std::mutex>& lock) {
   flush_in_progress_ = true;
 
   lock.unlock();
-  Status s = file_.WriteAt(write_at, staging_);
+  Status s = file_.WriteAt(write_at - origin_, staging_);
   if (s.ok()) s = file_.Sync(options_.sync_mode);
   lock.lock();
 
@@ -285,11 +287,11 @@ void LogManager::WriterLoop(std::stop_token stop) {
 Result<std::vector<LogRecord>> LogManager::ReadFrom(lsn_t start) const {
   std::vector<LogRecord> records;
   const lsn_t end = flushed_lsn_.load(std::memory_order_acquire);
-  if (start < kWalHeaderSize) start = kWalHeaderSize;
+  start = std::max<lsn_t>(start, origin_ + kWalHeaderSize);
   if (start >= end) return records;
 
   std::vector<std::byte> buffer(static_cast<size_t>(end - start));
-  SLATE_RETURN_IF_ERROR(file_.ReadAt(start, buffer));
+  SLATE_RETURN_IF_ERROR(file_.ReadAt(start - origin_, buffer));
 
   size_t pos = 0;
   while (pos + LogRecord::kHeaderSize <= buffer.size()) {
@@ -305,6 +307,40 @@ Result<std::vector<LogRecord>> LogManager::ReadFrom(lsn_t start) const {
     pos += size;
   }
   return records;
+}
+
+Status LogManager::Reset(lsn_t at_least) {
+  SLATE_RETURN_IF_ERROR(FlushAll());
+  std::unique_lock lock(append_latch_);
+  flush_done_.wait(lock, [this] { return !flush_in_progress_; });
+  if (!last_flush_status_.ok()) return last_flush_status_;
+  if (!active_.empty()) return Status::Internal("the log was reset while still being written");
+
+  // A new file moved over the old one, so that the name always leads to a
+  // complete log. The first record will follow the header, as in any log.
+  const lsn_t next = std::max(at_least, next_lsn_.load(std::memory_order_acquire));
+  const lsn_t origin = next - kWalHeaderSize;
+  std::filesystem::path fresh_path = path_;
+  fresh_path += ".new";
+  SLATE_ASSIGN_OR_RETURN(FileHandle fresh,
+                         FileHandle::Open(fresh_path, OpenFlags::kRead | OpenFlags::kWrite |
+                                                          OpenFlags::kCreate |
+                                                          OpenFlags::kTruncate));
+  SLATE_RETURN_IF_ERROR(WriteWalHeader(&fresh, origin));
+  std::error_code error;
+  std::filesystem::rename(fresh_path, path_, error);
+  if (error) return Status::IoError("cannot replace the log: " + error.message());
+  // From here the new file is the log, whatever the directory sync says.
+  file_ = std::move(fresh);
+  origin_ = origin;
+  next_lsn_.store(next, std::memory_order_release);
+  flushed_lsn_.store(next, std::memory_order_release);
+  active_base_lsn_ = next;
+  // If this fails, a power cut could bring the old file back, without whatever
+  // was committed to the new one. So nothing more may be committed.
+  last_flush_status_ = FileHandle::SyncDirectory(
+      path_.parent_path().empty() ? std::filesystem::path{"."} : path_.parent_path());
+  return last_flush_status_;
 }
 
 Status LogManager::Close() {

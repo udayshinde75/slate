@@ -3,16 +3,53 @@
 A relational database engine built from scratch in C++20 — storage engine, B+ tree indexes,
 ACID transactions, ARIES recovery, and a SQL front end.
 
-**Targets Linux and macOS** via one POSIX file layer; see [ADR-0007](docs/adr/0007-posix-both-platforms.md).
+Runs on Linux and macOS. [docs/COMPLETENESS.md](docs/COMPLETENESS.md) is the current status: what is
+supported, how it is tested, and what is missing.
 
-**Note for macOS:** See [ADR-0005](docs/adr/0005-linux-only.md) -- and note that it supersedes an
-earlier decision to target macOS, which was abandoned because the macOS file layer was never once
-compiled. Supporting what you actually test is the principle; this is the correction.
+## Try it
 
-**Status: Phases 0–7 complete; phase 8 (concurrency) in progress — lock manager landed.**
-Next: the concurrent B+ tree, then range locking for SERIALIZABLE. See [docs/PHASE7-STATUS.md](docs/PHASE7-STATUS.md). Phase 5 carries a provenance caveat — see
-[docs/PHASE5-PROVENANCE.md](docs/PHASE5-PROVENANCE.md). See `docs/design/06-roadmap-and-reading.md` for the
-full 16-phase plan.
+```bash
+cmake --preset release && cmake --build build/release -j
+./build/release/tools/slate-cli shop.slate
+```
+
+```sql
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name VARCHAR(40) NOT NULL, joined DATE);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER NOT NULL, total DOUBLE);
+CREATE INDEX orders_customer ON orders (customer);
+
+INSERT INTO customers VALUES (1, 'Ada', '2026-01-15'), (2, 'Grace', '2026-03-02'), (3, 'Edgar', NULL);
+INSERT INTO orders VALUES (10, 1, 99.5), (11, 1, 20), (12, 2, 45.25);
+
+SELECT c.name, COUNT(o.id) AS orders, COALESCE(SUM(o.total), 0) AS spent
+FROM customers c LEFT JOIN orders o ON o.customer = c.id
+GROUP BY c.name ORDER BY spent DESC;
+```
+
+```
++-------+--------+-------+
+| name  | orders | spent |
++-------+--------+-------+
+| Ada   | 2      | 119.5 |
+| Grace | 1      | 45.25 |
+| Edgar | 0      | 0     |
++-------+--------+-------+
+```
+
+`.help` lists the shell's own commands. From C++:
+
+```cpp
+#include "api/database.h"
+
+auto database = slate::Database::Open("shop.slate");
+if (!database.ok()) return 1;                        // database.status() says why
+auto connection = database.value()->Connect().value();
+auto result = connection->Execute("SELECT name FROM customers WHERE id = ?",
+                                  {slate::Value::Integer(1)});
+```
+
+A database can be open once at a time; a second attempt, from this program or another, is refused.
+To work from several threads, give each its own connection.
 
 ## Build
 
@@ -21,15 +58,8 @@ cmake --preset debug && cmake --build build/debug -j
 ctest --preset debug
 ```
 
-Presets: `debug` (assertions, expensive invariants, fault injection), `relwithdebinfo`, `release`,
+Presets: `debug` (assertions and expensive invariants), `relwithdebinfo` (profiling), `release`,
 `asan` (ASan+UBSan), `tsan`, `ci` (warnings are errors).
-
-Presets: `debug` (assertions + expensive invariants), `relwithdebinfo` (profiling), `release`,
-`asan` (ASan+UBSan), `tsan`, `ci` (warnings are errors).
-
-CI-only presets, which do **not** validate durability: `hosttest` (x86 Linux) and `arm64-hosttest`
-(aarch64 cross-build, runs under qemu — exercises the ARMv8 CRC path and the weak memory model on
-real ARM instructions).
 
 ## What exists today
 
@@ -56,52 +86,17 @@ real ARM instructions).
 | WAL | `src/recovery/log_manager.h` | LSN == byte offset, double-buffered, group commit, `prev_lsn` undo chains; the buffer pool's write-ahead rule is now enforced against it |
 | B+ tree | `src/index/b_plus_tree.h` | Split with 90/10 rightmost heuristic, borrow/merge on delete, leaf sibling chain, range scans, full structural `Validate()` |
 
-### Phase 0 verification
-
-| Check | Linux |
-|---|---|
-| 311 unit tests | pass |
-| ASan + UBSan | pass |
-| `-Werror`, full pedantic set | pass |
-| CRC32C vs RFC 3720 vectors | pass |
-| Hardware CRC == scalar reference | SSE4.2 |
-| Corruption matrix (bit rot / misdirect / torn header) | pass |
-| Allocate-free model check, 3000 random ops | pass |
-| Replacer conformance suite (3 policies x 9 tests) | pass |
-| 8-thread buffer pool torture, 16k ops | pass |
-| Slotted page vs `std::map` shadow model, 20k ops | pass |
-| Table heap vs model, 4k mixed ops | pass |
-| Page/tuple decoders on 8k random byte strings | pass |
-| Catalog round-trip: 300 tables, 30-column schemas, unicode names | pass |
-| ThreadSanitizer (concurrency + catalog suites) | pass |
-| B+ tree vs `std::map` shadow model, fixed + varlen keys | pass |
-| Key codec order preservation, 20k pairs/type incl. boundaries | pass |
-| WAL: write-ahead rule enforced end to end on 200 dirty evictions | pass |
-| WAL: 3,200 concurrent appends tile the log contiguously | pass |
-| WAL decoder on 20k random byte strings | pass |
-| **Crash matrix: SIGKILL at 24 points, storage stays coherent** | pass |
-| **Enumerated write faults: abort/tear at every physical write** | pass |
-| ARIES analysis: transaction table, dirty page table, losers | pass |
-| ARIES redo: three skip filters, verified idempotent | pass |
-| **End-to-end: 300 rows lost to a crash, all recovered by redo** | pass |
-| ARIES undo: CLRs, verified idempotent across repeated rollback | pass |
-| **SIGKILL a live process: committed rows recovered, uncommitted rolled back** | pass |
-| Lock manager: 25-cell compatibility matrix, FIFO anti-starvation, 2PL | pass |
-| Deadlock detection: waits-for cycles, deterministic victim selection | pass |
-| Live ROLLBACK: inserts, deletes and updates reverted via CLRs | pass |
-| Isolation levels enforced: dirty / non-repeatable reads demonstrated | pass |
-| `F_FULLFSYNC` durability path | n/a |
-
-The ARM column is a real aarch64 cross-build executed under qemu: the `crc32cx` and `crc32cb`
-instructions are present in the object code and produce byte-identical results to the software
-reference at every length 0..300 and every unaligned offset. Those are the same instructions the M2
-executes. The macOS column can only be filled in on the hardware, because
-`file_handle_darwin.cpp` does not compile anywhere else.
+| Transactions | `src/concurrency/` | Table-level two-phase locking with deadlock detection; rollback writes the same log records recovery does |
+| Recovery | `src/recovery/recovery_manager.h` | ARIES: analysis, redo, undo, run on every unclean open |
+| SQL | `src/parser/`, `src/planner/` | Pratt parser, binder, cost-based choice of index and join method |
+| Executor | `src/execution/executor.cpp` | One row at a time; hash and nested-loop joins, correlated subqueries, set operations |
+| Public API | `src/api/database.h` | `Database` and `Connection` |
+| Shell | `tools/slate-cli` | Interactive SQL |
 
 ## The catalog describes itself
 
 Metadata lives in ordinary system tables, not a bespoke format — so durability, checksums, crash
-recovery and (from phase 8) transactional DDL all come from machinery that already exists. See
+recovery and transactional DDL all come from machinery that already exists. See
 [ADR-0003](docs/adr/0003-catalog-in-system-tables.md).
 
 Two processes, one file. The second knows nothing but the path:
@@ -222,8 +217,9 @@ becomes wrong query results instead of a loud failure.
 
 ```
 include/slate/   public API surface — literally what an embedder can see
-src/common/      L-  no dependencies
-src/storage/     L0  disk and page primitives
+src/common/      no dependencies
+src/storage/     disk, page and table primitives
+src/             buffer, index, recovery, concurrency, catalog, parser, planner, execution, engine, api
 tests/unit/      mirrors src/ one-to-one
 cmake/           warning and sanitizer policy as INTERFACE targets
 docs/design/     the architecture documents
@@ -231,11 +227,3 @@ docs/design/     the architecture documents
 
 Module dependency rules are enforced by the compiler: warnings and internal headers are linked
 `PRIVATE`, so a module physically cannot reach through another module's dependencies.
-
-## Not yet implemented
-
-Phases 7–16: ARIES recovery, slotted pages, catalog, B+ tree, WAL, ARIES recovery,
-lock manager, MVCC, SQL parser, binder, optimizer, executor.
-
-`file_handle_darwin.cpp` has not been compiled yet — it needs the Apple SDK. It is the first thing
-`scripts/verify-mac.sh` will exercise.

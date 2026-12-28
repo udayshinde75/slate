@@ -17,6 +17,7 @@
 
 #include "../common/arena.h"
 #include "ast/ast.h"
+#include "../common/stack_guard.h"
 #include "lexer.h"
 
 #include <memory>
@@ -59,18 +60,34 @@ class Parser {
 
   // --- statements ---------------------------------------------------------
   Result<Statement*> ParseStatement();
+  // A whole query: WITH, set operations, ORDER BY and LIMIT included.
   Result<Statement*> ParseSelect();
+  Result<SelectStmt*> ParseSetOperation(int min_precedence);
+  // One SELECT, up to and including HAVING.
+  Result<SelectStmt*> ParseSelectCore();
+  [[nodiscard]] bool AtSelect(size_t ahead = 0) const {
+    return Peek(ahead).type == TokenType::kSelect || Peek(ahead).type == TokenType::kWith;
+  }
   Result<Statement*> ParseInsert();
   Result<Statement*> ParseUpdate();
   Result<Statement*> ParseDelete();
   Result<Statement*> ParseCreate();
   Result<Statement*> ParseDrop();
+  Result<Statement*> ParseAlter(const Token& start);   // the word ALTER is consumed
+  Result<ColumnDef> ParseColumnDef();
   Result<Statement*> ParseTransaction();
   Result<Statement*> ParseExplain();
 
   Result<TableRef*> ParseFromClause();
   Result<TableRef*> ParseTableRef();
   Result<TypeId> ParseTypeName(uint32_t* length);
+  // Consumes IF [NOT] EXISTS when it comes next. IF is not reserved, so a table
+  // may still be called that.
+  bool MatchIfExists(bool negated);
+  // Consumes an identifier that is a word only here, such as ALL.
+  bool MatchWord(std::string_view lower);
+  // (a, b, c)
+  Result<std::span<std::string_view>> ParseColumnNames(const char* context);
 
   // --- expressions (Pratt) ------------------------------------------------
   //
@@ -108,6 +125,23 @@ class Parser {
     for (size_t i = 0; i < items.size(); ++i) out[i] = items[i];
     return out;
   }
+
+  // Parsing recurses, and so does everything that walks the result. Without a
+  // limit, a few thousand opening parentheses overflow the stack.
+  static constexpr int kMaxNesting = 1000;
+  static constexpr int kMaxChain = 2000;
+  class Nesting {
+   public:
+    explicit Nesting(Parser* parser) : parser_(parser) { ++parser_->nesting_; }
+    ~Nesting() { --parser_->nesting_; }
+    Nesting(const Nesting&) = delete;
+    Nesting& operator=(const Nesting&) = delete;
+    [[nodiscard]] bool too_deep() const { return parser_->nesting_ > kMaxNesting || StackIsLow(); }
+
+   private:
+    Parser* parser_;
+  };
+  int nesting_ = 0;
 
   ParseResult* result_;
   std::vector<Token> tokens_;

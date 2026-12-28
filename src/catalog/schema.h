@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <span>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,9 +22,11 @@ struct Column {
   TypeId type = TypeId::kInvalid;
   uint32_t max_length = 0;   // declared VARCHAR(n) limit; 0 = unbounded
   bool nullable = true;
+  // DEFAULT, as text (see ParseValue). Unset means NULL.
+  std::optional<std::string> default_text = std::nullopt;
 
   static Column Fixed(std::string name, TypeId type, bool nullable = true) {
-    return Column{std::move(name), type, 0, nullable};
+    return Column{std::move(name), type, 0, nullable, std::nullopt};
   }
   static Column Varchar(std::string name, uint32_t n, bool nullable = true) {
     return Column{std::move(name), TypeId::kVarchar, n, nullable};
@@ -40,6 +43,14 @@ class Schema {
   Schema() = default;
 
   static Result<Schema> Create(std::vector<Column> columns);
+
+  // The columns of a query's result, which nothing stores: names may repeat, and
+  // a type may be unknown (SELECT NULL).
+  static Schema ForQuery(std::vector<Column> columns) {
+    Schema schema;
+    schema.columns_ = std::move(columns);
+    return schema;
+  }
 
   [[nodiscard]] size_t column_count() const noexcept { return columns_.size(); }
   [[nodiscard]] const Column& column(column_id_t i) const { return columns_[i]; }

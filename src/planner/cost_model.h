@@ -92,8 +92,7 @@ class CostModel {
   // hold every row. Charged in page reads so it is comparable with a scan.
   static PlanCost Sort(const PlanCost& input);
 
-  // Counts pages by walking the heap's page chain. O(pages), not O(rows), and
-  // called once per planned statement rather than per row.
+  // Walks the table the first time, and answers from TableInfo's estimate after.
   static Result<TableStats> Gather(TableInfo* table);
 };
 

@@ -1,8 +1,14 @@
 #include "expression_evaluator.h"
 
 #include "../common/macros.h"
+#include "../common/stack_guard.h"
+#include "../common/utf8.h"
+#include "../common/value_cast.h"
+#include "scalar_function.h"
 
 #include <cmath>
+#include <limits>
+#include <optional>
 #include <string>
 
 namespace slate {
@@ -30,6 +36,61 @@ bool AsDouble(const Value& value, double* out) {
     case TypeId::kDouble:  *out = value.AsDouble(); return true;
     default: return false;
   }
+}
+
+bool IsIntegral(const Value& value) {
+  return value.type() == TypeId::kInteger || value.type() == TypeId::kBigInt;
+}
+
+// In integers throughout. Going through double would lose every digit past 2^53,
+// and an overflow would come back as a plausible number instead of an error.
+Result<Value> IntegerArithmetic(BinaryOp op, const Value& left, const Value& right, TypeId type) {
+  SLATE_ASSIGN_OR_RETURN(const int64_t a, left.GetBigInt());
+  SLATE_ASSIGN_OR_RETURN(const int64_t b, right.GetBigInt());
+  int64_t result = 0;
+  bool overflow = false;
+  switch (op) {
+    case BinaryOp::kAdd:      overflow = __builtin_add_overflow(a, b, &result); break;
+    case BinaryOp::kSubtract: overflow = __builtin_sub_overflow(a, b, &result); break;
+    case BinaryOp::kMultiply: overflow = __builtin_mul_overflow(a, b, &result); break;
+    case BinaryOp::kDivide:
+      if (b == 0) return Status{StatusCode::kDivideByZero, "division by zero"};
+      // The one quotient that does not fit, and the CPU traps on it.
+      overflow = b == -1 && a == std::numeric_limits<int64_t>::min();
+      if (!overflow) result = a / b;
+      break;
+    case BinaryOp::kModulo:
+      if (b == 0) return Status{StatusCode::kDivideByZero, "modulo by zero"};
+      result = b == -1 ? 0 : a % b;
+      break;
+    default:
+      return Status{StatusCode::kInternalError, "unhandled binary operator"};
+  }
+  if (overflow) return Status::OutOfRange("BIGINT out of range");
+  return type == TypeId::kInteger ? CastValue(Value::BigInt(result), type)
+                                  : Result<Value>{Value::BigInt(result)};
+}
+
+// DATE plus or minus days, and the days between two dates.
+Result<Value> DateArithmetic(BinaryOp op, const Value& left, const Value& right) {
+  const bool dates = left.type() == TypeId::kDate && right.type() == TypeId::kDate;
+  const bool days = IsIntegral(left.type() == TypeId::kDate ? right : left);
+  if (dates ? op != BinaryOp::kSubtract
+            : !days || !(op == BinaryOp::kAdd ||
+                         (op == BinaryOp::kSubtract && left.type() == TypeId::kDate))) {
+    return Status::TypeMismatch("only DATE + days, DATE - days and DATE - DATE are defined");
+  }
+  SLATE_ASSIGN_OR_RETURN(const int64_t a, left.GetBigInt());
+  SLATE_ASSIGN_OR_RETURN(const int64_t b, right.GetBigInt());
+  int64_t result = 0;
+  if (op == BinaryOp::kAdd ? __builtin_add_overflow(a, b, &result)
+                           : __builtin_sub_overflow(a, b, &result)) {
+    return Status::OutOfRange("DATE out of range");
+  }
+  if (dates) return Value::BigInt(result);
+  // Years 0000 to 9999, which is what can be written and read back.
+  if (result < -719528 || result > 2932896) return Status::OutOfRange("DATE out of range");
+  return Value::Date(static_cast<int32_t>(result));
 }
 
 }  // namespace
@@ -71,18 +132,22 @@ bool ExpressionEvaluator::MatchesLike(std::string_view text, std::string_view pa
   size_t star_text = 0;
 
   while (t < text.size()) {
-    if (p < pattern.size() && (pattern[p] == '_' || pattern[p] == text[t])) {
-      ++t;
-      ++p;
-    } else if (p < pattern.size() && pattern[p] == '%') {
+    // `%` first: it is a wildcard even where the text itself holds a '%'.
+    if (p < pattern.size() && pattern[p] == '%') {
       // Remember this `%` and try matching it against nothing first.
       star_pattern = p;
       star_text = t;
       ++p;
+    } else if (p < pattern.size() && pattern[p] == '_') {
+      t += Utf8Length(text, t);   // one character, however many bytes
+      ++p;
+    } else if (p < pattern.size() && pattern[p] == text[t]) {
+      ++t;
+      ++p;
     } else if (star_pattern != std::string_view::npos) {
       // Mismatch: let the last `%` swallow one more character and retry.
       p = star_pattern + 1;
-      ++star_text;
+      star_text += Utf8Length(text, star_text);
       t = star_text;
     } else {
       return false;
@@ -98,21 +163,10 @@ Trilean ExpressionEvaluator::CompareValues(BinaryOp op, const Value& left, const
   // `WHERE x = NULL` match nothing, however many NULLs are in the column.
   if (left.IsNull() || right.IsNull()) return Trilean::kUnknown;
 
-  int cmp = 0;
-  if (IsVariableLength(left.type()) && IsVariableLength(right.type())) {
-    const std::string_view a = left.AsString();
-    const std::string_view b = right.AsString();
-    cmp = a.compare(b) < 0 ? -1 : (a == b ? 0 : 1);
-  } else {
-    double a = 0;
-    double b = 0;
-    if (!AsDouble(left, &a) || !AsDouble(right, &b)) {
-      // The binder rejects incomparable pairs, so reaching here means a type
-      // the evaluator does not handle rather than a user error.
-      return Trilean::kUnknown;
-    }
-    cmp = a < b ? -1 : (a > b ? 1 : 0);
-  }
+  // The binder rejects incomparable pairs, so no answer here means a NaN.
+  const std::optional<int> compared = left.Compare(right);
+  if (!compared.has_value()) return Trilean::kUnknown;
+  const int cmp = *compared;
 
   switch (op) {
     case BinaryOp::kEquals:       return FromBool(cmp == 0);
@@ -132,6 +186,9 @@ Result<Trilean> ExpressionEvaluator::EvaluatePredicate(const BoundExpr* expr,
 }
 
 Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalContext& context) {
+  if (StackIsLow()) {
+    return Status{StatusCode::kInvalidArgument, "the expression is nested too deeply"};
+  }
   SLATE_CHECK(expr != nullptr, "cannot evaluate a null expression");
 
   switch (expr->kind) {
@@ -165,36 +222,43 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
 
     case BoundExprType::kSubquery: {
       const auto* subquery = static_cast<const BoundSubquery*>(expr);
-      if (context.subquery_results == nullptr) {
-        return Status{StatusCode::kInternalError, "subquery results were not supplied"};
+      if (context.subqueries == nullptr) {
+        return Status{StatusCode::kInternalError, "nothing was supplied to run subqueries"};
       }
-      auto found = context.subquery_results->find(subquery->plan);
-      if (found == context.subquery_results->end()) {
-        return Status{StatusCode::kInternalError, "no result for this subquery"};
+      Value value;
+      if (subquery->subquery_kind == SubqueryKind::kIn) {
+        SLATE_ASSIGN_OR_RETURN(value, Evaluate(subquery->value, context));
       }
-      const SubqueryResult& result = found->second;
+      SLATE_ASSIGN_OR_RETURN(const SubqueryResult* const found,
+                             context.subqueries->Get(subquery, context));
+      const SubqueryResult& result = *found;
 
       switch (subquery->subquery_kind) {
         case SubqueryKind::kExists:
           return Value::Boolean(subquery->negated ? !result.has_rows : result.has_rows);
 
-        case SubqueryKind::kScalar:
-          // A scalar subquery over no rows is NULL, not an error. Over several
-          // rows it IS an error, and that is checked when the result is
-          // materialised rather than here.
-          return result.values.empty() ? Value{} : result.values.front();
+        case SubqueryKind::kScalar: {
+          // Over no rows it is NULL, not an error. Over several it IS an error,
+          // which running it has already reported.
+          if (result.values.empty()) return Value::Null(subquery->type);
+          const Value& only = result.values.front();
+          if (only.IsNull() || !IsVariableLength(only.type()) ||
+              context.string_arena == nullptr) {
+            return only;
+          }
+          // The result can be discarded before the row that uses it.
+          context.string_arena->emplace_back(only.AsString());
+          return Value::Varchar(context.string_arena->back());
+        }
 
         case SubqueryKind::kIn: {
-          SLATE_ASSIGN_OR_RETURN(const Value value, Evaluate(subquery->value, context));
+          // Over no rows even NULL is not in it: there is nothing to compare with.
+          if (!result.has_rows) return Value::Boolean(subquery->negated);
           if (value.IsNull()) return Value::Null(TypeId::kBoolean);
 
-          bool found_match = false;
-          for (const Value& candidate : result.values) {
-            if (CompareValues(BinaryOp::kEquals, value, candidate) == Trilean::kTrue) {
-              found_match = true;
-              break;
-            }
-          }
+          std::string key;
+          AppendHashKey(value, &key);
+          const bool found_match = result.keys.contains(key);
           // The NULL rule, same as IN (list): a NULL in the result set means a
           // non-match is UNKNOWN rather than FALSE, because the NULL might have
           // been the match. So `x NOT IN (SELECT ...)` returns nothing when the
@@ -254,6 +318,10 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
 
         case BinaryOp::kLike: {
           if (left.IsNull() || right.IsNull()) return Value::Null(TypeId::kBoolean);
+          // The binder checks this too, but it cannot see a parameter's type.
+          if (!IsVariableLength(left.type()) || !IsVariableLength(right.type())) {
+            return Status::TypeMismatch("LIKE needs strings");
+          }
           return Value::Boolean(MatchesLike(left.AsString(), right.AsString()));
         }
 
@@ -262,6 +330,9 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
           // string is a common and wrong shortcut -- it silently turns a missing
           // value into a present one.
           if (left.IsNull() || right.IsNull()) return Value::Null(TypeId::kVarchar);
+          if (!IsVariableLength(left.type()) || !IsVariableLength(right.type())) {
+            return Status::TypeMismatch("|| needs strings");
+          }
           if (context.string_arena == nullptr) {
             return Status{StatusCode::kInternalError,
                           "|| needs a string arena; the caller did not supply one"};
@@ -277,6 +348,12 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
         default: {
           // Arithmetic. NULL propagates rather than erroring.
           if (left.IsNull() || right.IsNull()) return Value::Null(expr->type);
+          if (left.type() == TypeId::kDate || right.type() == TypeId::kDate) {
+            return DateArithmetic(binary->op, left, right);
+          }
+          if (IsIntegral(left) && IsIntegral(right)) {
+            return IntegerArithmetic(binary->op, left, right, expr->type);
+          }
           double a = 0;
           double b = 0;
           if (!AsDouble(left, &a) || !AsDouble(right, &b)) {
@@ -299,12 +376,8 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
             default:
               return Status{StatusCode::kInternalError, "unhandled binary operator"};
           }
-          // Integer arithmetic stays integral; only a real type promotes.
-          if (expr->type == TypeId::kInteger) {
-            return Value::Integer(static_cast<int32_t>(result));
-          }
-          if (expr->type == TypeId::kBigInt) {
-            return Value::BigInt(static_cast<int64_t>(result));
+          if (std::isinf(result) && !std::isinf(a) && !std::isinf(b)) {
+            return Status::OutOfRange("DOUBLE out of range");
           }
           return Value::Double(result);
         }
@@ -316,12 +389,13 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
       SLATE_ASSIGN_OR_RETURN(const Value operand, Evaluate(unary->operand, context));
       if (unary->op == UnaryOp::kNot) return FromTrilean(TrileanNot(ToTrilean(operand)));
       if (operand.IsNull()) return Value::Null(expr->type);
+      if (IsIntegral(operand)) {
+        return IntegerArithmetic(BinaryOp::kSubtract, Value::Integer(0), operand, expr->type);
+      }
       double value = 0;
       if (!AsDouble(operand, &value)) {
         return Status{StatusCode::kInternalError, "cannot negate a non-numeric value"};
       }
-      if (expr->type == TypeId::kInteger) return Value::Integer(static_cast<int32_t>(-value));
-      if (expr->type == TypeId::kBigInt) return Value::BigInt(static_cast<int64_t>(-value));
       return Value::Double(-value);
     }
 
@@ -363,6 +437,17 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
       }
       return FromTrilean(in_list->negated ? TrileanNot(result) : result);
     }
+
+    case BoundExprType::kOuterRef: {
+      const auto* outer = static_cast<const BoundOuterRef*>(expr);
+      if (outer->index >= context.outer_values.size()) {
+        return Status{StatusCode::kInternalError, "no value for an enclosing query's column"};
+      }
+      return context.outer_values[outer->index];
+    }
+
+    case BoundExprType::kFunction:
+      return EvaluateFunction(static_cast<const BoundFunction*>(expr), context);
 
     case BoundExprType::kCase: {
       const auto* case_expr = static_cast<const BoundCase*>(expr);

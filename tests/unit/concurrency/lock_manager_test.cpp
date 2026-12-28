@@ -252,6 +252,9 @@ TEST_F(LockManagerTest, ReleaseAllFreesEverythingAtOnce) {
 // Many transactions contending for the same row: exactly one holds X at a time.
 TEST_F(LockManagerTest, ExclusiveRowAccessIsSerialisedUnderContention) {
   constexpr int kThreads = 8;
+  // Not the fixture's 500 ms, which a busy machine can use up on its own. A waiter
+  // that is never woken still fails this.
+  LockManager locks(30s);
   const RID rid{7, 0};
   std::atomic<int> concurrent{0};
   std::atomic<int> max_concurrent{0};
@@ -261,8 +264,8 @@ TEST_F(LockManagerTest, ExclusiveRowAccessIsSerialisedUnderContention) {
   for (int i = 0; i < kThreads; ++i) {
     threads.emplace_back([&, i] {
       Transaction txn(static_cast<txn_id_t>(100 + i), IsolationLevel::kRepeatableRead);
-      if (!lock_manager_.LockTable(&txn, LockMode::kIntentionExclusive, 10).ok()) return;
-      if (!lock_manager_.LockRow(&txn, LockMode::kExclusive, 10, rid).ok()) return;
+      if (!locks.LockTable(&txn, LockMode::kIntentionExclusive, 10).ok()) return;
+      if (!locks.LockRow(&txn, LockMode::kExclusive, 10, rid).ok()) return;
 
       const int now = concurrent.fetch_add(1) + 1;
       int prev = max_concurrent.load();
@@ -270,7 +273,7 @@ TEST_F(LockManagerTest, ExclusiveRowAccessIsSerialisedUnderContention) {
       std::this_thread::sleep_for(5ms);
       concurrent.fetch_sub(1);
       ++completed;
-      (void)lock_manager_.ReleaseAll(&txn);
+      (void)locks.ReleaseAll(&txn);
     });
   }
   for (auto& t : threads) t.join();

@@ -1,22 +1,79 @@
 # What works, what does not
 
-**573 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
-had drifted apart.
+Current as of 2026-12-28. The first half describes Slate as it is now; the second is a history of how
+it got here, in which older sections describe limits that no longer exist.
 
-## Verified end to end, through the CLI
+## Supported
 
-A statement typed at the prompt goes: lexer -> parser -> binder -> cost model -> executor -> heap and
-index -> WAL -> disk, and back.
+- **Tables**: `CREATE TABLE` with `PRIMARY KEY`, `UNIQUE`, `NOT NULL` and `DEFAULT`; `DROP TABLE`;
+  `ALTER TABLE` to add, drop and rename columns or rename the table; `IF [NOT] EXISTS`.
+- **Indexes**: `CREATE [UNIQUE] INDEX` on one or several columns, `DROP INDEX`.
+- **Changes**: `INSERT` (several rows, or from a query), `UPDATE`, `DELETE`.
+- **Queries**: `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`, `CASE`,
+  `BETWEEN`, `LIKE`; `INNER`, `LEFT`, `RIGHT`, `FULL` and `CROSS JOIN`; `UNION [ALL]`, `INTERSECT`,
+  `EXCEPT`; `WITH`; subqueries in `FROM` and anywhere an expression goes, correlated or not.
+- **Functions**: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`; `CAST`, `UPPER`, `LOWER`, `LENGTH`, `SUBSTR`,
+  `TRIM`, `REPLACE`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `COALESCE`, `NULLIF`, `YEAR`, `MONTH`, `DAY`.
+- **Transactions**: `BEGIN`, `COMMIT`, `ROLLBACK`, covering table and index definitions too. A
+  statement that fails undoes only itself. Transactions are serializable.
+- **Several connections** in one process. A second process is refused while the file is open. Tables are locked as a whole: readers share, a writer waits
+  for everyone else using that table. A deadlock rolls one transaction back; a wait ends after 30
+  seconds.
+- **Crashes**: whatever `COMMIT` returned for is there after reopening, and nothing unfinished is.
+- **EXPLAIN** shows a plan without running it.
 
-- **DDL**: CREATE TABLE, DROP TABLE, CREATE INDEX (with backfill)
-- **DML**: INSERT (multi-row), UPDATE, DELETE, all maintaining indexes
-- **Queries**: WHERE, projections, expressions, ORDER BY (both directions), LIMIT/OFFSET, DISTINCT
-- **Joins**: INNER, LEFT, RIGHT, FULL, CROSS
-- **Aggregates**: COUNT, SUM, AVG, MIN, MAX, GROUP BY, HAVING, COUNT(DISTINCT)
-- **Access paths**: sequential scan, index point lookup, range scan, reverse scan, composite prefix,
-  chosen by cost
-- **Transactions**: BEGIN / COMMIT / ROLLBACK interactively, with autocommit otherwise
-- **Durability**: data and indexes survive a process restart; ARIES recovery runs on unclean open
+## How it is checked
+
+- The test suite in debug, ASan+UBSan, GCC with warnings as errors, and GCC release builds; the
+  concurrent tests under TSan.
+- Random queries and random changes, with constraints, rollbacks and reopening, run in both Slate and
+  SQLite and compared. These found most of the wrong answers listed under "Before 1.0" below.
+- The log of a killed process, cut at many points and recovered each time, with every index compared
+  to its table.
+
+The scripts for the last two are in `scripts/checks/`.
+
+## Not supported
+
+Each of these is refused with an error:
+
+`DECIMAL`, `CHECK`, foreign keys, views, triggers, window functions, `SAVEPOINT`, `JOIN ... USING`,
+`NATURAL JOIN`, `NULLS FIRST/LAST`, `WITH RECURSIVE`, `INTERSECT ALL`, `EXCEPT ALL`, `ON CONFLICT`,
+`RETURNING`, `CREATE TABLE ... AS`, `CURRENT_DATE`, `EXPLAIN ANALYZE`.
+
+## Known limits
+
+- **More threads are not faster.** Writers to one table take turns. The B+ tree alone, measured with
+  `btree_concurrency_bench`, is slower with 8 threads than with 1; why is not yet known.
+- **A crash can waste space.** Pages that were free, or being freed, are forgotten rather than reused.
+  No data is affected.
+- **The log is emptied only when no transaction is open** and it has passed 64 MB. If transactions
+  overlap without a break, it keeps growing.
+- **After a failed disk write the database stops** and has to be reopened, which recovers it.
+- **`ALTER TABLE` that adds or drops a column copies the table**, so it takes time and space in
+  proportion.
+- **The file format changed** (version 2). Files from earlier versions are refused and have to be
+  recreated.
+- **The cost model's constants are estimates**, not measurements. They affect speed, not answers.
+
+## Before 1.0: what was wrong (fixed 2026-12-28)
+
+Silent wrong answers or lost data, each with a test now:
+
+- **A join checked only the equal keys of its `ON` condition.** `ON a.x = b.y AND a.z > 5` ignored the
+  second half, and outer joins padded the wrong rows.
+- **Closing the database with a transaction open kept its changes**, as if it had committed.
+- **A crash in the middle of an index split or merge could damage the index.** The whole change is now
+  one log record.
+- **Two programs could open the same file**, each overwriting what the other wrote.
+- **Two connections could overwrite each other's changes.** Nothing took table locks.
+- **`EXPLAIN` of a change carried it out.** Numbers out of range were stored as different ones.
+- **A grouped subquery inside a grouped query mixed up the two sets of groups**, and a subquery used as
+  a value took the first of several rows instead of refusing.
+- **`DROP TABLE` left its indexes behind**, and table definitions did not roll back.
+- **The log grew forever.** Deeply nested statements could overflow the stack.
+
+# History
 
 ## Two audit findings
 
@@ -231,41 +288,3 @@ stop recovery from running at all:
   skipped recovery. The engine now records one only after everything has been saved.
 
 Commits already stranded behind old damage, by a build from before this change, are not recovered.
-
-## Known bugs, reproduced and not yet fixed
-
-- **A crash in the middle of a split or merge can damage that index.** Each page is logged as its own
-  record. With the log cut at 150 points inside such a sequence, 81 left an index disagreeing with its
-  table; at 151 points outside one, none did. The table itself was right every time. The sequence
-  needs to become a single record.
-- **DROP TABLE leaves the table's indexes in the catalog**, so their names cannot be reused.
-
-Not tested: several connections writing at once through SQL. The executor never takes row locks, so
-nothing separates their changes, and a rollback could undo a value another connection has replaced.
-
-## Not implemented, and honest about it
-
-- **Cost-based build-side choice.** The right input is always the build side. Choosing by size needs
-  statistics on both inputs.
-- **Correlated subqueries** -- rejected cleanly at bind time rather than misresolved.
-- **NULLs in a UNIQUE index** -- two NULLs count as duplicates, where standard SQL allows any number.
-  Ordinary indexes accept them.
-- **String functions**, DATE arithmetic, CAST, `ORDER BY` on an expression.
-
-## Known-unverified, carried from earlier phases
-
-- **`btree_concurrency_bench` has never produced a scaling number.** The dev container has one
-  hardware thread, so the benchmark refuses to print a table it cannot measure. B-link (step 3 of
-  the concurrent tree) is deferred until it can run on real hardware.
-- **The cost model's constants are guesses.** `kRandomPageMultiplier = 4.0` and
-  `kRangeSelectivity = 0.30` are reasoned defaults, not measurements. The tests pin down the
-  *decisions* so the constants can be calibrated without rewriting the suite.
-- **`CostModel::Gather` walks the heap** counting rows on every planned statement. Correct, not
-  fast.
-
-## Suggested order from here
-
-1. **Subqueries** -- the largest gap between this and SQL a person would recognise.
-2. **Index-only scans** -- a large win, and cheap now that the planner costs plans.
-3. **Hash join** -- matters once tables are big enough for O(n*m) to hurt.
-4. **Calibrate the cost model** on real hardware, alongside the concurrency benchmark.

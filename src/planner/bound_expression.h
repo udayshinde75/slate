@@ -23,7 +23,7 @@ struct LogicalOp;
 
 enum class BoundExprType : uint8_t {
   kConstant, kColumnRef, kBinaryOp, kUnaryOp, kIsNull, kBetween, kInList, kCase, kParameter,
-  kAggregateRef, kSubquery,
+  kAggregateRef, kSubquery, kFunction, kOuterRef,
 };
 
 struct BoundExpr {
@@ -87,6 +87,19 @@ struct BoundCase : BoundExpr {
   BoundExpr* else_result = nullptr;
 };
 
+enum class ScalarFunction : uint8_t {
+  kCast, kUpper, kLower, kLength, kSubstr, kTrim, kReplace, kAbs, kRound, kFloor, kCeil,
+  kCoalesce, kNullIf, kYear, kMonth, kDay,
+};
+const char* ScalarFunctionName(ScalarFunction function) noexcept;
+
+// A function of one row's values. CAST is one of them: `type` is its target.
+struct BoundFunction : BoundExpr {
+  ScalarFunction function = ScalarFunction::kCast;
+  std::span<BoundExpr*> arguments;
+  uint32_t length = 0;              // CAST(x AS VARCHAR(length)); 0 means any
+};
+
 enum class AggregateKind : uint8_t { kCount, kCountStar, kSum, kAvg, kMin, kMax };
 const char* AggregateKindName(AggregateKind kind) noexcept;
 
@@ -108,11 +121,10 @@ enum class SubqueryKind : uint8_t {
 
 // A subquery, with its plan already built.
 //
-// UNCORRELATED ONLY, for now: the inner query does not reference the outer
-// row, so it can be evaluated ONCE and its result reused for every row. A
-// correlated subquery would have to run per outer row, which is a different
-// execution strategy (and the reason correlated subqueries are slow enough to
-// be worth rewriting into joins).
+// One that does not mention the enclosing query is worked out ONCE and its result
+// reused for every row. One that does is run again for each distinct combination
+// of the outer values it reads, which `outer_values` lists: the inner query sees
+// them as BoundOuterRefs, by position.
 //
 // The plan is held by shared_ptr because BoundExpr lives in an arena and must
 // stay trivially destructible, while a LogicalOp tree owns unique_ptr children.
@@ -121,6 +133,13 @@ struct BoundSubquery : BoundExpr {
   BoundExpr* value = nullptr;      // the left side of IN
   bool negated = false;
   const LogicalOp* plan = nullptr;  // owned by BoundStatement::subquery_plans
+  std::span<BoundExpr*> outer_values;   // evaluated in the ENCLOSING query's row
+};
+
+// A value from the row of the query around this one. Constant while this one runs.
+struct BoundOuterRef : BoundExpr {
+  uint32_t index = 0;               // into BoundSubquery::outer_values
+  std::string_view name;
 };
 
 struct BoundParameter : BoundExpr {

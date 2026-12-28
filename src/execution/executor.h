@@ -85,8 +85,13 @@ struct ExecutionContext {
   // its own records.
   LogManager* pool_log = nullptr;
 
-  // Materialised subquery results, or null when the statement has none.
-  const std::map<const void*, SubqueryResult>* subquery_results = nullptr;
+  // Where DDL records the storage it creates and discards, for whoever ends the
+  // transaction. Null means nobody will: a DROP then frees its pages at once.
+  DdlChanges* ddl = nullptr;
+
+  // Runs the statement's subqueries, or null when it has none.
+  SubquerySource* subqueries = nullptr;
+  std::span<const Value> outer_values;     // see EvalContext
 };
 
 class Executor {
@@ -131,11 +136,8 @@ struct QueryResult {
 Result<QueryResult> Execute(const LogicalOp* plan, const ExecutionContext& context,
                             const std::vector<std::string>& output_names);
 
-// Runs a bound statement, evaluating its subqueries first.
-//
-// Subqueries are uncorrelated, so each is evaluated ONCE and its result reused
-// for every row of the outer query. Running them per row would give the same
-// answer at N times the cost.
+// Runs a bound statement, subqueries included. Each is run when it is first
+// needed, and again only for outer values it has not seen.
 Result<QueryResult> ExecuteStatement(const BoundStatement& bound,
                                      const ExecutionContext& context);
 

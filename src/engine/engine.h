@@ -27,6 +27,8 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace slate {
 
@@ -66,12 +68,26 @@ class Engine {
   void set_next_txn_id(txn_id_t id) noexcept { next_txn_id_ = id; }
 
   // Reverses one kIndexInsert / kIndexDelete record, for a live rollback and for
-  // recovery alike. Here because it needs the catalog to find the tree, and this
-  // is the lowest layer that has both.
+  // recovery alike.
   //
   // Idempotent: removing an absent key and restoring a present one both succeed.
   // A crash can repeat a step whose CLR was lost, so they have to.
   Status UndoIndexRecord(const LogRecord& record);
+
+  // Gives back the pages of tables and indexes nothing refers to any more, once
+  // the log is durable up to `lsn`, the record that made it so.
+  Status FreeStorage(const std::vector<StorageRef>& storage, lsn_t lsn);
+
+  // Puts everything on disk and empties the log, which otherwise only grows.
+  // Precondition: no transaction is open. `next_txn_id` is saved first, because
+  // the log is what remembers ids after a crash.
+  Status TrimLog(txn_id_t next_txn_id);
+
+  // For when a change can be neither finished nor taken back: memory no longer
+  // says what the log says. Nothing more is accepted or written, and the next
+  // Open() recovers from the log.
+  void Fail(Status why);
+  [[nodiscard]] Status failure() const;
 
   // Flush, checkpoint, and mark the database cleanly shut down so the next
   // Open() can skip recovery. Idempotent.
@@ -90,6 +106,8 @@ class Engine {
   txn_id_t next_txn_id_ = kFirstUserTxnId;
   bool opened_ = false;   // Open() finished, recovery included
   bool closed_ = false;
+  mutable std::mutex failure_latch_;
+  Status failure_;
 };
 
 }  // namespace slate

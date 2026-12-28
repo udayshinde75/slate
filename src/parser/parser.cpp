@@ -2,6 +2,7 @@
 
 #include "../common/macros.h"
 
+#include <cctype>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,8 @@ Status Parser::ErrorAt(const Token& token, std::string_view message) const {
 
 Result<Statement*> Parser::ParseStatement() {
   switch (Peek().type) {
+    case TokenType::kWith:
+    case TokenType::kLParen:
     case TokenType::kSelect:   return ParseSelect();
     case TokenType::kInsert:   return ParseInsert();
     case TokenType::kUpdate:   return ParseUpdate();
@@ -91,14 +94,136 @@ Result<Statement*> Parser::ParseStatement() {
     case TokenType::kBegin:
     case TokenType::kCommit:
     case TokenType::kRollback: return ParseTransaction();
-    default:
+    default: {
+      const Token& start = Peek();
+      if (MatchWord("alter")) return ParseAlter(start);
       return ErrorAt(Peek(), std::string{"expected a statement but found "} +
                                  TokenTypeName(Peek().type));
+    }
+  }
+}
+
+const char* SetOpName(SetOp op) noexcept {
+  switch (op) {
+    case SetOp::kUnion:     return "UNION";
+    case SetOp::kIntersect: return "INTERSECT";
+    case SetOp::kExcept:    return "EXCEPT";
+    case SetOp::kNone:      break;
+  }
+  return "?";
+}
+
+bool Parser::MatchWord(std::string_view lower) {
+  const std::string_view word = Peek().value;
+  if (!Check(TokenType::kIdentifier) || word.size() != lower.size()) return false;
+  for (size_t i = 0; i < word.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(word[i])) != lower[i]) return false;
+  }
+  Advance();
+  return true;
+}
+
+Result<SelectStmt*> Parser::ParseSetOperation(int min_precedence) {
+  SelectStmt* left = nullptr;
+  if (Check(TokenType::kLParen)) {   // with an ORDER BY or LIMIT of its own
+    Advance();
+    SLATE_ASSIGN_OR_RETURN(Statement* inner, ParseSelect());
+    SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "parenthesised query").status());
+    left = static_cast<SelectStmt*>(inner);
+  } else {
+    SLATE_ASSIGN_OR_RETURN(left, ParseSelectCore());
+  }
+  for (;;) {
+    const Token& token = Peek();
+    SetOp op = SetOp::kNone;
+    if (token.type == TokenType::kUnion) op = SetOp::kUnion;
+    if (token.type == TokenType::kIntersect) op = SetOp::kIntersect;
+    if (token.type == TokenType::kExcept) op = SetOp::kExcept;
+    // INTERSECT binds tighter than the other two, which are read left to right.
+    const int precedence = op == SetOp::kIntersect ? 2 : 1;
+    if (op == SetOp::kNone || precedence < min_precedence) return left;
+    Advance();
+    auto* node = MakeNode<SelectStmt>(NodeType::kSelectStmt, token);
+    node->set_op = op;
+    node->set_all = MatchWord("all");
+    if (node->set_all && op != SetOp::kUnion) {
+      return ErrorAt(token, std::string{SetOpName(op)} + " ALL is not supported");
+    }
+    if (!node->set_all) Match(TokenType::kDistinct);   // what it means anyway
+    node->left = left;
+    SLATE_ASSIGN_OR_RETURN(node->right, ParseSetOperation(precedence + 1));
+    left = node;
   }
 }
 
 Result<Statement*> Parser::ParseSelect() {
-  const Token& start = Advance();   // SELECT
+  const Nesting nesting(this);
+  if (nesting.too_deep()) return ErrorAt(Peek(), "the statement is nested too deeply");
+  const Token& start = Peek();
+  std::vector<CommonTable> with;
+  if (Match(TokenType::kWith)) {
+    if (Check(TokenType::kIdentifier) && Peek(1).type == TokenType::kIdentifier &&
+        MatchWord("recursive")) {
+      return ErrorAt(start, "WITH RECURSIVE is not supported");
+    }
+    do {
+      CommonTable table{};
+      SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "WITH"));
+      table.name = name.value;
+      if (Check(TokenType::kLParen)) {
+        SLATE_ASSIGN_OR_RETURN(table.columns, ParseColumnNames("WITH column list"));
+      }
+      SLATE_RETURN_IF_ERROR(Expect(TokenType::kAs, "WITH").status());
+      SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, "WITH").status());
+      SLATE_ASSIGN_OR_RETURN(Statement* query, ParseSelect());
+      SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "WITH").status());
+      table.query = static_cast<SelectStmt*>(query);
+      with.push_back(table);
+    } while (Match(TokenType::kComma));
+  }
+
+  const bool parenthesised = Check(TokenType::kLParen);
+  SLATE_ASSIGN_OR_RETURN(SelectStmt * stmt, ParseSetOperation(1));
+  const bool more = Check(TokenType::kOrder) || Check(TokenType::kLimit) ||
+                    Check(TokenType::kOffset);
+  if ((stmt->set_op != SetOp::kNone && more) ||
+      (parenthesised && (more || !with.empty()))) {
+    auto* from = MakeNode<SubqueryRef>(NodeType::kSubqueryRef, start);
+    from->query = stmt;
+    std::vector<SelectItem> items{
+        SelectItem{MakeNode<StarExpr>(NodeType::kStar, start), std::string_view{}}};
+    stmt = MakeNode<SelectStmt>(NodeType::kSelectStmt, start);
+    stmt->select_list = Intern(items);
+    stmt->from = from;
+  }
+  if (!with.empty()) stmt->with = Intern(with);
+  if (Match(TokenType::kOrder)) {
+    SLATE_RETURN_IF_ERROR(Expect(TokenType::kBy, "ORDER BY").status());
+    std::vector<OrderByItem> order;
+    do {
+      OrderByItem item{};
+      SLATE_ASSIGN_OR_RETURN(item.expr, ParseExpr(0));
+      if (Match(TokenType::kDesc)) {
+        item.descending = true;
+        item.nulls_first = false;   // SQL default: NULLS LAST for DESC
+      } else {
+        Match(TokenType::kAsc);
+      }
+      order.push_back(item);
+    } while (Match(TokenType::kComma));
+    stmt->order_by = Intern(order);
+  }
+  if (Match(TokenType::kLimit)) {
+    SLATE_ASSIGN_OR_RETURN(stmt->limit, ParseExpr(0));
+  }
+  if (Match(TokenType::kOffset)) {
+    SLATE_ASSIGN_OR_RETURN(stmt->offset, ParseExpr(0));
+  }
+  return static_cast<Statement*>(stmt);
+}
+
+Result<SelectStmt*> Parser::ParseSelectCore() {
+  SLATE_ASSIGN_OR_RETURN(const Token start, Expect(TokenType::kSelect, "query"));
   auto* stmt = MakeNode<SelectStmt>(NodeType::kSelectStmt, start);
   stmt->distinct = Match(TokenType::kDistinct);
 
@@ -134,32 +259,12 @@ Result<Statement*> Parser::ParseSelect() {
   if (Match(TokenType::kHaving)) {
     SLATE_ASSIGN_OR_RETURN(stmt->having, ParseExpr(0));
   }
-  if (Match(TokenType::kOrder)) {
-    SLATE_RETURN_IF_ERROR(Expect(TokenType::kBy, "ORDER BY").status());
-    std::vector<OrderByItem> order;
-    do {
-      OrderByItem item{};
-      SLATE_ASSIGN_OR_RETURN(item.expr, ParseExpr(0));
-      if (Match(TokenType::kDesc)) {
-        item.descending = true;
-        item.nulls_first = false;   // SQL default: NULLS LAST for DESC
-      } else {
-        Match(TokenType::kAsc);
-      }
-      order.push_back(item);
-    } while (Match(TokenType::kComma));
-    stmt->order_by = Intern(order);
-  }
-  if (Match(TokenType::kLimit)) {
-    SLATE_ASSIGN_OR_RETURN(stmt->limit, ParseExpr(0));
-  }
-  if (Match(TokenType::kOffset)) {
-    SLATE_ASSIGN_OR_RETURN(stmt->offset, ParseExpr(0));
-  }
-  return static_cast<Statement*>(stmt);
+  return stmt;
 }
 
 Result<TableRef*> Parser::ParseFromClause() {
+  const Nesting nesting(this);
+  if (nesting.too_deep()) return ErrorAt(Peek(), "the statement is nested too deeply");
   SLATE_ASSIGN_OR_RETURN(TableRef* left, ParseTableRef());
 
   for (;;) {
@@ -207,6 +312,26 @@ Result<TableRef*> Parser::ParseFromClause() {
 }
 
 Result<TableRef*> Parser::ParseTableRef() {
+  if (Check(TokenType::kLParen)) {
+    const Token& open = Advance();
+    if (!AtSelect() && !Check(TokenType::kLParen)) {   // FROM a JOIN (b JOIN c ON ...) ON ...
+      SLATE_ASSIGN_OR_RETURN(TableRef* inner, ParseFromClause());
+      SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "parenthesised join").status());
+      return inner;
+    }
+    auto* node = MakeNode<SubqueryRef>(NodeType::kSubqueryRef, open);
+    SLATE_ASSIGN_OR_RETURN(Statement* query, ParseSelect());
+    node->query = static_cast<SelectStmt*>(query);
+    SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "subquery in FROM").status());
+    if (Match(TokenType::kAs) || Check(TokenType::kIdentifier)) {
+      SLATE_ASSIGN_OR_RETURN(const Token alias, Expect(TokenType::kIdentifier, "table alias"));
+      node->alias = alias.value;
+      if (Check(TokenType::kLParen)) {
+        SLATE_ASSIGN_OR_RETURN(node->columns, ParseColumnNames("column aliases"));
+      }
+    }
+    return static_cast<TableRef*>(node);
+  }
   SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "table name"));
   auto* node = MakeNode<BaseTableRef>(NodeType::kTableRef, name);
   node->table = name.value;
@@ -238,7 +363,7 @@ Result<Statement*> Parser::ParseInsert() {
     stmt->columns = Intern(columns);
   }
 
-  if (Check(TokenType::kSelect)) {
+  if (AtSelect()) {
     SLATE_ASSIGN_OR_RETURN(Statement* source, ParseSelect());
     stmt->source = static_cast<SelectStmt*>(source);
     return static_cast<Statement*>(stmt);
@@ -314,6 +439,19 @@ Result<TypeId> Parser::ParseTypeName(uint32_t* length) {
     case TokenType::kDate:      type = TypeId::kDate; break;
     case TokenType::kTimestamp: type = TypeId::kTimestamp; break;
     case TokenType::kVarchar:   type = TypeId::kVarchar; break;
+    case TokenType::kIdentifier: {
+      // Other names for the types there are. SMALLINT and REAL get a type at least
+      // as wide. DECIMAL is absent on purpose: storing money as a DOUBLE without
+      // saying so would be worse than refusing it.
+      std::string name{token.value};
+      for (char& c : name) c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+      if (name == "smallint") type = TypeId::kInteger;
+      if (name == "real") type = TypeId::kFloat;
+      if (name == "bool") type = TypeId::kBoolean;
+      if (name == "char" || name == "character") type = TypeId::kVarchar;
+      if (type != TypeId::kInvalid) break;
+      return ErrorAt(token, "no such type: " + std::string{token.value});
+    }
     default:
       return ErrorAt(token, std::string{"expected a type name but found "} +
                                 TokenTypeName(token.type));
@@ -326,93 +464,169 @@ Result<TypeId> Parser::ParseTypeName(uint32_t* length) {
   return type;
 }
 
+bool Parser::MatchIfExists(bool negated) {
+  const Token& word = Peek();
+  const bool is_if = word.type == TokenType::kIdentifier && word.value.size() == 2 &&
+                     (word.value[0] | 0x20) == 'i' && (word.value[1] | 0x20) == 'f';
+  if (!is_if) return false;
+  if (negated && Peek(1).type != TokenType::kNot) return false;
+  if (Peek(negated ? 2 : 1).type != TokenType::kExists) return false;
+  for (int i = 0; i < (negated ? 3 : 2); ++i) Advance();
+  return true;
+}
+
+Result<std::span<std::string_view>> Parser::ParseColumnNames(const char* context) {
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, context).status());
+  std::vector<std::string_view> names;
+  do {
+    SLATE_ASSIGN_OR_RETURN(const Token column, Expect(TokenType::kIdentifier, context));
+    names.push_back(column.value);
+  } while (Match(TokenType::kComma));
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, context).status());
+  return Intern(names);
+}
+
+Result<ColumnDef> Parser::ParseColumnDef() {
+  ColumnDef column{};
+  SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "column definition"));
+  column.name = name.value;
+  SLATE_ASSIGN_OR_RETURN(column.type, ParseTypeName(&column.length));
+
+  for (;;) {
+    if (Match(TokenType::kNot)) {
+      SLATE_RETURN_IF_ERROR(Expect(TokenType::kNull, "NOT NULL").status());
+      column.nullable = false;
+    } else if (Match(TokenType::kNull)) {
+      column.nullable = true;
+    } else if (Match(TokenType::kPrimary)) {
+      SLATE_RETURN_IF_ERROR(Expect(TokenType::kKey, "PRIMARY KEY").status());
+      column.primary_key = true;
+      column.nullable = false;   // PRIMARY KEY implies NOT NULL
+    } else if (Match(TokenType::kUnique)) {
+      column.unique = true;
+    } else if (Match(TokenType::kDefault)) {
+      SLATE_ASSIGN_OR_RETURN(column.default_value, ParseExpr(0));
+    } else {
+      break;
+    }
+  }
+  return column;
+}
+
 Result<Statement*> Parser::ParseCreate() {
   const Token& start = Advance();   // CREATE
   const bool unique = Match(TokenType::kUnique);
 
   if (Match(TokenType::kIndex)) {
+    const bool if_not_exists = MatchIfExists(/*negated=*/true);
     SLATE_ASSIGN_OR_RETURN(const Token index, Expect(TokenType::kIdentifier, "index name"));
     SLATE_RETURN_IF_ERROR(Expect(TokenType::kOn, "CREATE INDEX").status());
     SLATE_ASSIGN_OR_RETURN(const Token table, Expect(TokenType::kIdentifier, "CREATE INDEX"));
-    SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, "CREATE INDEX").status());
 
     auto* stmt = MakeNode<CreateIndexStmt>(NodeType::kCreateIndexStmt, start);
     stmt->index = index.value;
     stmt->table = table.value;
     stmt->unique = unique;
-    std::vector<std::string_view> columns;
-    do {
-      SLATE_ASSIGN_OR_RETURN(const Token column, Expect(TokenType::kIdentifier, "index columns"));
-      columns.push_back(column.value);
-    } while (Match(TokenType::kComma));
-    SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "CREATE INDEX").status());
-    stmt->columns = Intern(columns);
+    stmt->if_not_exists = if_not_exists;
+    SLATE_ASSIGN_OR_RETURN(stmt->columns, ParseColumnNames("CREATE INDEX"));
     return static_cast<Statement*>(stmt);
   }
 
   if (unique) return ErrorAt(start, "UNIQUE is only valid for CREATE INDEX");
   SLATE_RETURN_IF_ERROR(Expect(TokenType::kTable, "CREATE").status());
+  const bool if_not_exists = MatchIfExists(/*negated=*/true);
   SLATE_ASSIGN_OR_RETURN(const Token table, Expect(TokenType::kIdentifier, "CREATE TABLE"));
   SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, "CREATE TABLE").status());
 
   auto* stmt = MakeNode<CreateTableStmt>(NodeType::kCreateTableStmt, start);
   stmt->table = table.value;
+  stmt->if_not_exists = if_not_exists;
 
   std::vector<ColumnDef> columns;
-  std::vector<std::string_view> primary_key;
+  std::vector<std::span<std::string_view>> unique_keys;
   do {
     // Table-level PRIMARY KEY (a, b), as opposed to a column definition.
     if (Check(TokenType::kPrimary)) {
       Advance();
       SLATE_RETURN_IF_ERROR(Expect(TokenType::kKey, "PRIMARY KEY").status());
-      SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, "PRIMARY KEY").status());
-      do {
-        SLATE_ASSIGN_OR_RETURN(const Token column, Expect(TokenType::kIdentifier, "PRIMARY KEY"));
-        primary_key.push_back(column.value);
-      } while (Match(TokenType::kComma));
-      SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "PRIMARY KEY").status());
+      if (!stmt->primary_key.empty()) return ErrorAt(start, "a table has only one PRIMARY KEY");
+      SLATE_ASSIGN_OR_RETURN(stmt->primary_key, ParseColumnNames("PRIMARY KEY"));
+      continue;
+    }
+    if (Match(TokenType::kUnique)) {
+      SLATE_ASSIGN_OR_RETURN(auto key, ParseColumnNames("UNIQUE"));
+      unique_keys.push_back(key);
       continue;
     }
 
-    ColumnDef column{};
-    SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "column definition"));
-    column.name = name.value;
-    SLATE_ASSIGN_OR_RETURN(column.type, ParseTypeName(&column.length));
-
-    for (;;) {
-      if (Match(TokenType::kNot)) {
-        SLATE_RETURN_IF_ERROR(Expect(TokenType::kNull, "NOT NULL").status());
-        column.nullable = false;
-      } else if (Match(TokenType::kNull)) {
-        column.nullable = true;
-      } else if (Match(TokenType::kPrimary)) {
-        SLATE_RETURN_IF_ERROR(Expect(TokenType::kKey, "PRIMARY KEY").status());
-        column.primary_key = true;
-        column.nullable = false;   // PRIMARY KEY implies NOT NULL
-      } else if (Match(TokenType::kUnique)) {
-        column.unique = true;
-      } else if (Match(TokenType::kDefault)) {
-        SLATE_ASSIGN_OR_RETURN(column.default_value, ParseExpr(0));
-      } else {
-        break;
-      }
-    }
+    SLATE_ASSIGN_OR_RETURN(const ColumnDef column, ParseColumnDef());
     columns.push_back(column);
   } while (Match(TokenType::kComma));
 
   SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "CREATE TABLE").status());
   if (columns.empty()) return ErrorAt(start, "a table needs at least one column");
   stmt->columns = Intern(columns);
-  stmt->primary_key = Intern(primary_key);
+  stmt->unique_keys = Intern(unique_keys);
   return static_cast<Statement*>(stmt);
+}
+
+// The words here are not reserved, so that columns may still be called "add" or
+// "to". COLUMN is optional: it is one only if a name follows.
+Result<Statement*> Parser::ParseAlter(const Token& start) {
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kTable, "ALTER").status());
+  SLATE_ASSIGN_OR_RETURN(const Token table, Expect(TokenType::kIdentifier, "ALTER TABLE"));
+  auto* stmt = MakeNode<AlterTableStmt>(NodeType::kAlterTableStmt, start);
+  stmt->table = table.value;
+  const auto skip_column = [&] {
+    if (Peek(1).type == TokenType::kIdentifier) MatchWord("column");
+  };
+
+  if (MatchWord("add")) {
+    skip_column();
+    stmt->action = AlterAction::kAddColumn;
+    SLATE_ASSIGN_OR_RETURN(stmt->column, ParseColumnDef());
+    return static_cast<Statement*>(stmt);
+  }
+  if (Match(TokenType::kDrop)) {
+    skip_column();
+    stmt->action = AlterAction::kDropColumn;
+    SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "DROP COLUMN"));
+    stmt->old_name = name.value;
+    return static_cast<Statement*>(stmt);
+  }
+  if (MatchWord("rename")) {
+    if (Peek(2).type != TokenType::kIdentifier && MatchWord("to")) {
+      stmt->action = AlterAction::kRenameTable;
+    } else {
+      skip_column();
+      stmt->action = AlterAction::kRenameColumn;
+      SLATE_ASSIGN_OR_RETURN(const Token old_name, Expect(TokenType::kIdentifier, "RENAME"));
+      stmt->old_name = old_name.value;
+      if (!MatchWord("to")) return ErrorAt(Peek(), "expected TO and the new name");
+    }
+    SLATE_ASSIGN_OR_RETURN(const Token new_name, Expect(TokenType::kIdentifier, "RENAME"));
+    stmt->new_name = new_name.value;
+    return static_cast<Statement*>(stmt);
+  }
+  return ErrorAt(Peek(), "expected ADD, DROP or RENAME after ALTER TABLE");
 }
 
 Result<Statement*> Parser::ParseDrop() {
   const Token& start = Advance();   // DROP
+  if (Match(TokenType::kIndex)) {
+    const bool if_exists = MatchIfExists(/*negated=*/false);
+    SLATE_ASSIGN_OR_RETURN(const Token index, Expect(TokenType::kIdentifier, "DROP INDEX"));
+    auto* stmt = MakeNode<DropIndexStmt>(NodeType::kDropIndexStmt, start);
+    stmt->index = index.value;
+    stmt->if_exists = if_exists;
+    return static_cast<Statement*>(stmt);
+  }
   SLATE_RETURN_IF_ERROR(Expect(TokenType::kTable, "DROP").status());
+  const bool if_exists = MatchIfExists(/*negated=*/false);
   SLATE_ASSIGN_OR_RETURN(const Token table, Expect(TokenType::kIdentifier, "DROP TABLE"));
   auto* stmt = MakeNode<DropTableStmt>(NodeType::kDropTableStmt, start);
   stmt->table = table.value;
+  stmt->if_exists = if_exists;
   return static_cast<Statement*>(stmt);
 }
 

@@ -23,6 +23,7 @@
 #include "transaction.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -66,6 +67,10 @@ class TransactionManager {
   // live rollback and a crash rollback cannot diverge. Without one, rolling back
   // a transaction that changed an index is an error.
   void set_index_undo(RecoveryManager::IndexUndoFn fn) { index_undo_ = std::move(fn); }
+
+  // Runs `work` if no transaction is open, and keeps new ones from starting until
+  // it is done. Returns Ok without running it otherwise.
+  Status RunIfIdle(const std::function<Status()>& work);
 
   [[nodiscard]] Transaction* Get(txn_id_t id);
   [[nodiscard]] size_t active_count() const;

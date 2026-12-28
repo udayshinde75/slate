@@ -50,6 +50,9 @@ constexpr uint16_t FixedTypeSize(TypeId type) noexcept {
   }
 }
 constexpr bool IsVariableLength(TypeId t) noexcept { return FixedTypeSize(t) == 0; }
+constexpr bool IsFloating(TypeId t) noexcept {
+  return t == TypeId::kFloat || t == TypeId::kDouble;
+}
 constexpr bool IsNumeric(TypeId t) noexcept {
   return t == TypeId::kInteger || t == TypeId::kBigInt || t == TypeId::kFloat ||
          t == TypeId::kDouble;

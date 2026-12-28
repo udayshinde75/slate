@@ -24,6 +24,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace slate {
@@ -31,9 +32,22 @@ namespace slate {
 // A subquery's materialised result.
 struct SubqueryResult {
   std::vector<Value> values;             // one per row, single column
+  std::unordered_set<std::string> keys;  // the same as hash keys, for IN
   std::vector<std::string> storage;      // owns any strings among them
   bool has_rows = false;
   bool has_null = false;                 // matters for IN and NOT IN
+};
+
+struct EvalContext;
+
+// Where the evaluator gets a subquery's result: running a plan is beyond it.
+class SubquerySource {
+ public:
+  virtual ~SubquerySource() = default;
+  // `context` is the row the subquery stands in. The result is good until the
+  // same subquery is asked for again.
+  virtual Result<const SubqueryResult*> Get(const BoundSubquery* subquery,
+                                            const EvalContext& context) = 0;
 };
 
 // SQL's boolean, which has three values rather than two.
@@ -71,13 +85,10 @@ struct EvalContext {
   // reallocation would invalidate those views (see BUG-multirow-varchar.md).
   std::deque<std::string>* string_arena = nullptr;
 
-  // Results of the statement's subqueries, keyed by plan pointer.
-  //
-  // Evaluated ONCE before the main plan runs, because these are uncorrelated:
-  // the inner query does not see the outer row, so re-running it per row would
-  // produce the same answer at N times the cost. This cache is what makes
-  // `WHERE id IN (SELECT ...)` a single extra query rather than one per row.
-  const std::map<const void*, SubqueryResult>* subquery_results = nullptr;
+  SubquerySource* subqueries = nullptr;
+
+  // Inside a subquery: the values it reads from the row around it.
+  std::span<const Value> outer_values;
 };
 
 class ExpressionEvaluator {

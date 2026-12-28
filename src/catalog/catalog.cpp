@@ -45,6 +45,7 @@ const Schema& SysColumnsSchema() {
       Column{"max_length", TypeId::kInteger, 0, false},
       Column{"nullable", TypeId::kBoolean, 0, false},
       Column{"name", TypeId::kVarchar, 0, false},
+      Column{"default_value", TypeId::kVarchar, 0, true},   // NULL when there is none
   });
   return schema;
 }
@@ -87,12 +88,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Open(BufferPoolManager* pool, DiskMana
 // ---------------------------------------------------------------------------
 // Bootstrap: a brand new database
 //
-// NOT YET CRASH-ATOMIC. A crash partway through leaves allocated pages that
-// nothing references, because there is no log to roll back (phase 6) and no
-// transaction to abort (phase 8). Ordering is chosen so the failure mode is a
-// leak rather than a corrupt catalog: the header's catalog root is published
-// LAST, so a database whose header has no root is simply "not yet
-// bootstrapped" and gets bootstrapped again on the next open.
+// Not logged: the log is attached afterwards. The header's catalog root is
+// published LAST, so a crash partway through leaves a database that is simply
+// "not yet bootstrapped" and is bootstrapped again on the next open, at the cost
+// of a few unused pages.
 // ---------------------------------------------------------------------------
 Status Catalog::Bootstrap() {
   struct Spec {
@@ -121,8 +120,8 @@ Status Catalog::Bootstrap() {
   // Now that the heaps exist, describe them in themselves.
   for (const Spec& spec : specs) {
     TableInfo* info = tables_[spec.oid].get();
-    SLATE_RETURN_IF_ERROR(WriteTableRow(spec.oid, spec.name, info->first_page_id));
-    SLATE_RETURN_IF_ERROR(WriteColumnRows(spec.oid, spec.schema));
+    SLATE_RETURN_IF_ERROR(WriteTableRow(spec.oid, spec.name, info->first_page_id, nullptr));
+    SLATE_RETURN_IF_ERROR(WriteColumnRows(spec.oid, spec.schema, nullptr));
   }
 
   next_oid_ = kFirstUserOid;
@@ -149,8 +148,8 @@ Status Catalog::Load() {
   std::vector<Row> rows;
   const Schema& ts = SysTablesSchema();
 
-  for (auto it = sys_tables->Begin(); it != sys_tables->End(); ++it) {
-    SLATE_RETURN_IF_ERROR(it.status());
+  auto table_rows = sys_tables->Begin();
+  for (auto& it = table_rows; it != sys_tables->End(); ++it) {
     SLATE_ASSIGN_OR_RETURN(const Value oid_v, it.tuple().GetValue(ts, 0));
     SLATE_ASSIGN_OR_RETURN(const Value name_v, it.tuple().GetValue(ts, 1));
     SLATE_ASSIGN_OR_RETURN(const Value page_v, it.tuple().GetValue(ts, 2));
@@ -158,6 +157,7 @@ Status Catalog::Load() {
                        std::string{name_v.AsString()},
                        static_cast<page_id_t>(page_v.AsInteger())});
   }
+  SLATE_RETURN_IF_ERROR(table_rows.status());   // a failed scan also stops at End()
   if (rows.empty()) {
     return Status::Corruption("slate_tables is empty; the catalog should describe itself");
   }
@@ -189,8 +189,8 @@ Status Catalog::Load() {
   std::unordered_map<table_oid_t, std::vector<std::pair<int32_t, Column>>> gathered;
 
   TableHeap* columns_heap = columns_it->second->heap.get();
-  for (auto it = columns_heap->Begin(); it != columns_heap->End(); ++it) {
-    SLATE_RETURN_IF_ERROR(it.status());
+  auto column_rows = columns_heap->Begin();
+  for (auto& it = column_rows; it != columns_heap->End(); ++it) {
     SLATE_ASSIGN_OR_RETURN(const Value oid_v, it.tuple().GetValue(cs, 0));
     const auto oid = static_cast<table_oid_t>(oid_v.AsInteger());
     if (oid == kSysTablesOid || oid == kSysColumnsOid || oid == kSysIndexesOid) {
@@ -201,6 +201,7 @@ Status Catalog::Load() {
     SLATE_ASSIGN_OR_RETURN(const Value len_v, it.tuple().GetValue(cs, 3));
     SLATE_ASSIGN_OR_RETURN(const Value nullable_v, it.tuple().GetValue(cs, 4));
     SLATE_ASSIGN_OR_RETURN(const Value name_v, it.tuple().GetValue(cs, 5));
+    SLATE_ASSIGN_OR_RETURN(const Value default_v, it.tuple().GetValue(cs, 6));
 
     const auto raw_type = static_cast<uint8_t>(type_v.AsInteger());
     if (raw_type == 0 || raw_type > static_cast<uint8_t>(TypeId::kBlob)) {
@@ -212,8 +213,11 @@ Status Catalog::Load() {
     col.type = static_cast<TypeId>(raw_type);
     col.max_length = static_cast<uint32_t>(len_v.AsInteger());
     col.nullable = nullable_v.AsBoolean();
+    if (!default_v.IsNull()) col.default_text = std::string{default_v.AsString()};
     gathered[oid].emplace_back(ordinal_v.AsInteger(), std::move(col));
   }
+
+  SLATE_RETURN_IF_ERROR(column_rows.status());
 
   for (auto& [oid, columns] : gathered) {
     auto table = tables_.find(oid);
@@ -245,18 +249,19 @@ Status Catalog::Load() {
 // ---------------------------------------------------------------------------
 // Row writers
 // ---------------------------------------------------------------------------
-Status Catalog::WriteTableRow(table_oid_t oid, std::string_view name, page_id_t first_page) {
+Status Catalog::WriteTableRow(table_oid_t oid, std::string_view name, page_id_t first_page,
+                              TxnContext* txn) {
   const std::vector<Value> values = {Value::Integer(static_cast<int32_t>(oid)),
                                      Value::Varchar(name),
                                      Value::Integer(static_cast<int32_t>(first_page))};
   SLATE_ASSIGN_OR_RETURN(Tuple tuple, Tuple::Build(SysTablesSchema(), values));
   SLATE_ASSIGN_OR_RETURN(const RID rid,
-                         tables_[kSysTablesOid]->heap->InsertTuple(tuple, CatalogTxn()));
+                         tables_[kSysTablesOid]->heap->InsertTuple(tuple, txn));
   (void)rid;
   return Status::Ok();
 }
 
-Status Catalog::WriteColumnRows(table_oid_t oid, const Schema& schema) {
+Status Catalog::WriteColumnRows(table_oid_t oid, const Schema& schema, TxnContext* txn) {
   TableHeap* heap = tables_[kSysColumnsOid]->heap.get();
   const auto n = static_cast<column_id_t>(schema.column_count());
   for (column_id_t i = 0; i < n; ++i) {
@@ -268,9 +273,11 @@ Status Catalog::WriteColumnRows(table_oid_t oid, const Schema& schema) {
         Value::Integer(static_cast<int32_t>(col.max_length)),
         Value::Boolean(col.nullable),
         Value::Varchar(col.name),
+        col.default_text.has_value() ? Value::Varchar(*col.default_text)
+                                     : Value::Null(TypeId::kVarchar),
     };
     SLATE_ASSIGN_OR_RETURN(Tuple tuple, Tuple::Build(SysColumnsSchema(), values));
-    SLATE_ASSIGN_OR_RETURN(const RID rid, heap->InsertTuple(tuple, CatalogTxn()));
+    SLATE_ASSIGN_OR_RETURN(const RID rid, heap->InsertTuple(tuple, txn));
     (void)rid;
   }
   return Status::Ok();
@@ -283,8 +290,7 @@ TxnContext* Catalog::CatalogTxn() {
   return log_ != nullptr ? &catalog_txn_ : nullptr;
 }
 
-Status Catalog::WriteIndexRow(const IndexInfo& info) {
-  TxnContext* txn = CatalogTxn();
+Status Catalog::WriteIndexRow(const IndexInfo& info, TxnContext* txn) {
   std::string key_columns;
   for (size_t i = 0; i < info.key_columns.size(); ++i) {
     if (i > 0) key_columns += ',';
@@ -311,8 +317,8 @@ Status Catalog::LoadIndexes() {
 
   const Schema& is = SysIndexesSchema();
   TableHeap* heap = sys->second->heap.get();
-  for (auto it = heap->Begin(); it != heap->End(); ++it) {
-    SLATE_RETURN_IF_ERROR(it.status());
+  auto it = heap->Begin();
+  for (; it != heap->End(); ++it) {
     auto info = std::make_unique<IndexInfo>();
     SLATE_ASSIGN_OR_RETURN(const Value oid_v, it.tuple().GetValue(is, 0));
     SLATE_ASSIGN_OR_RETURN(const Value table_v, it.tuple().GetValue(is, 1));
@@ -342,20 +348,17 @@ Status Catalog::LoadIndexes() {
       pos = comma + 1;
     }
 
-    // A later row for the same oid supersedes an earlier one. That is how
-    // UpdateIndexRoot works: it appends rather than rewriting in place, so the
-    // newest row wins and a crash mid-update leaves the previous root intact.
     next_index_oid_ = std::max<index_oid_t>(next_index_oid_, info->oid + 1);
     index_name_index_[Lower(info->name)] = info->oid;
     indexes_[info->oid] = std::move(info);
   }
-  return Status::Ok();
+  return it.status();
 }
 
 Result<IndexInfo*> Catalog::CreateIndex(std::string_view name, table_oid_t table,
                                         page_id_t root_page_id,
                                         std::vector<column_id_t> key_columns, bool is_unique,
-                                        bool is_primary) {
+                                        bool is_primary, TxnContext* txn) {
   if (name.empty()) return Status::InvalidArgument("index name cannot be empty");
   if (key_columns.empty()) return Status::InvalidArgument("an index needs at least one key column");
 
@@ -380,7 +383,7 @@ Result<IndexInfo*> Catalog::CreateIndex(std::string_view name, table_oid_t table
   index_name_index_[Lower(name)] = raw->oid;
   indexes_[raw->oid] = std::move(info);
 
-  if (Status s = WriteIndexRow(*raw); !s.ok()) {
+  if (Status s = WriteIndexRow(*raw, txn != nullptr ? txn : CatalogTxn()); !s.ok()) {
     indexes_.erase(raw->oid);
     index_name_index_.erase(Lower(name));
     return s;
@@ -395,27 +398,6 @@ void Catalog::AttachLog(LogManager* log) {
   for (auto& [oid, info] : tables_) {
     if (info->heap) info->heap->set_log(log);
   }
-}
-
-Status Catalog::UpdateIndexRoot(index_oid_t index, page_id_t new_root) {
-  std::unique_lock lock(latch_);
-  auto it = indexes_.find(index);
-  if (it == indexes_.end()) {
-    return Status::NotFound("no index with oid " + std::to_string(index));
-  }
-  if (it->second->root_page_id == new_root) return Status::Ok();
-  it->second->root_page_id = new_root;
-
-  // Append a fresh row rather than editing the old one in place. LoadIndexes
-  // takes the last row for an oid, so the newest root wins -- and a crash
-  // partway through leaves the PREVIOUS root readable, which is a valid tree,
-  // rather than a half-written row that is neither.
-  //
-  // The write goes through the catalog's own logged heap, so a crash after a
-  // root split recovers the new root along with everything else. Without
-  // logging here the row exists only in the buffer pool and the split is
-  // durable while the pointer to it is not -- which is worse than not splitting.
-  return WriteIndexRow(*it->second);
 }
 
 IndexInfo* Catalog::GetIndex(std::string_view name) {
@@ -441,33 +423,50 @@ std::vector<IndexInfo*> Catalog::GetTableIndexes(table_oid_t table) {
   return out;
 }
 
-Status Catalog::DeleteRowsFor(table_oid_t oid) {
+Status Catalog::DeleteRows(table_oid_t system, column_id_t key, uint32_t oid, TxnContext* txn) {
   // Collect first, delete second: mutating a heap while scanning it is asking
   // for trouble, and the row counts here are tiny.
-  {
-    TableHeap* heap = tables_[kSysTablesOid]->heap.get();
-    const Schema& ts = SysTablesSchema();
-    std::vector<RID> victims;
-    for (auto it = heap->Begin(); it != heap->End(); ++it) {
-      SLATE_RETURN_IF_ERROR(it.status());
-      SLATE_ASSIGN_OR_RETURN(const Value oid_v, it.tuple().GetValue(ts, 0));
-      if (static_cast<table_oid_t>(oid_v.AsInteger()) == oid) victims.push_back(it.rid());
-    }
-    for (const RID& rid : victims) SLATE_RETURN_IF_ERROR(heap->DeleteTuple(rid, CatalogTxn()));
+  const TableInfo& table = *tables_[system];
+  std::vector<RID> victims;
+  auto it = table.heap->Begin();
+  for (; it != table.heap->End(); ++it) {
+    SLATE_ASSIGN_OR_RETURN(const Value value, it.tuple().GetValue(table.schema, key));
+    if (static_cast<uint32_t>(value.AsInteger()) == oid) victims.push_back(it.rid());
   }
-  {
-    TableHeap* heap = tables_[kSysColumnsOid]->heap.get();
-    const Schema& cs = SysColumnsSchema();
-    std::vector<RID> victims;
-    for (auto it = heap->Begin(); it != heap->End(); ++it) {
-      SLATE_RETURN_IF_ERROR(it.status());
-      SLATE_ASSIGN_OR_RETURN(const Value oid_v, it.tuple().GetValue(cs, 0));
-      if (static_cast<table_oid_t>(oid_v.AsInteger()) == oid) victims.push_back(it.rid());
-    }
-    // Logged as well: an unlogged delete means a dropped table reappears after
-    // a crash, pointing at pages that have since been reallocated.
-    for (const RID& rid : victims) SLATE_RETURN_IF_ERROR(heap->DeleteTuple(rid, CatalogTxn()));
+  SLATE_RETURN_IF_ERROR(it.status());
+  for (const RID& rid : victims) SLATE_RETURN_IF_ERROR(table.heap->DeleteTuple(rid, txn));
+  return Status::Ok();
+}
+
+Status Catalog::DropIndexLocked(index_oid_t oid, TxnContext* txn) {
+  auto found = indexes_.find(oid);
+  SLATE_CHECK(found != indexes_.end(), "dropping an index the catalog does not hold");
+  SLATE_RETURN_IF_ERROR(DeleteRows(kSysIndexesOid, 0, oid, txn));
+  index_name_index_.erase(Lower(found->second->name));
+  indexes_.erase(found);
+  return Status::Ok();
+}
+
+Status Catalog::DropIndex(std::string_view name, TxnContext* txn) {
+  std::unique_lock lock(latch_);
+  auto found = index_name_index_.find(Lower(name));
+  if (found == index_name_index_.end()) {
+    return Status::NotFound("no such index: " + std::string{name});
   }
+  SLATE_RETURN_IF_ERROR(DropIndexLocked(found->second, txn != nullptr ? txn : CatalogTxn()));
+  version_.fetch_add(1, std::memory_order_release);
+  return Status::Ok();
+}
+
+Status Catalog::Reload() {
+  std::unique_lock lock(latch_);
+  name_index_.clear();
+  tables_.clear();
+  index_name_index_.clear();
+  indexes_.clear();
+  SLATE_RETURN_IF_ERROR(Load());
+  for (auto& [oid, info] : tables_) info->heap->set_log(log_);
+  version_.fetch_add(1, std::memory_order_release);
   return Status::Ok();
 }
 
@@ -488,7 +487,8 @@ Status Catalog::FreeTablePages(page_id_t first_page) {
 // ---------------------------------------------------------------------------
 // DDL
 // ---------------------------------------------------------------------------
-Result<TableInfo*> Catalog::CreateTable(std::string_view name, const Schema& schema) {
+Result<TableInfo*> Catalog::CreateTable(std::string_view name, const Schema& schema,
+                                        TxnContext* txn) {
   if (name.empty()) return Status::InvalidArgument("table name cannot be empty");
   if (schema.column_count() == 0) {
     return Status::InvalidArgument("a table needs at least one column");
@@ -502,7 +502,8 @@ Result<TableInfo*> Catalog::CreateTable(std::string_view name, const Schema& sch
     return Status::AlreadyExists("table '" + std::string{name} + "' already exists");
   }
 
-  SLATE_ASSIGN_OR_RETURN(auto heap, TableHeap::Create(pool_, log_, CatalogTxn()));
+  if (txn == nullptr) txn = CatalogTxn();
+  SLATE_ASSIGN_OR_RETURN(auto heap, TableHeap::Create(pool_, log_, txn));
   const table_oid_t oid = next_oid_++;
 
   auto info = std::make_unique<TableInfo>();
@@ -518,13 +519,14 @@ Result<TableInfo*> Catalog::CreateTable(std::string_view name, const Schema& sch
 
   // Publish to the system tables. A failure here leaves the in-memory catalog
   // ahead of the persisted one, so it is undone rather than left inconsistent.
-  if (Status s = WriteTableRow(oid, name, raw->first_page_id); !s.ok()) {
+  if (Status s = WriteTableRow(oid, name, raw->first_page_id, txn); !s.ok()) {
     tables_.erase(oid);
     name_index_.erase(Lower(name));
     return s;
   }
-  if (Status s = WriteColumnRows(oid, schema); !s.ok()) {
-    (void)DeleteRowsFor(oid);
+  if (Status s = WriteColumnRows(oid, schema, txn); !s.ok()) {
+    (void)DeleteRows(kSysTablesOid, 0, oid, txn);
+    (void)DeleteRows(kSysColumnsOid, 0, oid, txn);
     tables_.erase(oid);
     name_index_.erase(Lower(name));
     return s;
@@ -534,7 +536,46 @@ Result<TableInfo*> Catalog::CreateTable(std::string_view name, const Schema& sch
   return raw;
 }
 
-Status Catalog::DropTable(std::string_view name) {
+Status Catalog::RenameTable(table_oid_t oid, std::string_view name, TxnContext* txn) {
+  if (name.empty()) return Status::InvalidArgument("table name cannot be empty");
+  if (IsSystemTable(name)) {
+    return Status::InvalidArgument("'" + std::string{name} + "' is a reserved system table");
+  }
+  std::unique_lock lock(latch_);
+  auto table = tables_.find(oid);
+  if (table == tables_.end() || IsSystemTable(table->second->name)) {
+    return Status::InvalidArgument("cannot rename that table");
+  }
+  const auto taken = name_index_.find(Lower(name));
+  if (taken != name_index_.end() && taken->second != oid) {
+    return Status::AlreadyExists("table '" + std::string{name} + "' already exists");
+  }
+  if (txn == nullptr) txn = CatalogTxn();
+  SLATE_RETURN_IF_ERROR(DeleteRows(kSysTablesOid, 0, oid, txn));
+  SLATE_RETURN_IF_ERROR(WriteTableRow(oid, name, table->second->first_page_id, txn));
+  name_index_.erase(Lower(table->second->name));
+  table->second->name = std::string{name};
+  name_index_[Lower(name)] = oid;
+  version_.fetch_add(1, std::memory_order_release);
+  return Status::Ok();
+}
+
+Status Catalog::RenameColumns(table_oid_t oid, const Schema& schema, TxnContext* txn) {
+  std::unique_lock lock(latch_);
+  auto table = tables_.find(oid);
+  if (table == tables_.end() || IsSystemTable(table->second->name) ||
+      schema.column_count() != table->second->schema.column_count()) {
+    return Status::InvalidArgument("cannot rename the columns of that table");
+  }
+  if (txn == nullptr) txn = CatalogTxn();
+  SLATE_RETURN_IF_ERROR(DeleteRows(kSysColumnsOid, 0, oid, txn));
+  SLATE_RETURN_IF_ERROR(WriteColumnRows(oid, schema, txn));
+  table->second->schema = schema;
+  version_.fetch_add(1, std::memory_order_release);
+  return Status::Ok();
+}
+
+Status Catalog::DropTable(std::string_view name, TxnContext* txn) {
   if (IsSystemTable(name)) {
     return Status::InvalidArgument("cannot drop system table '" + std::string{name} + "'");
   }
@@ -550,15 +591,20 @@ Status Catalog::DropTable(std::string_view name) {
 
   const page_id_t first_page = table->second->first_page_id;
 
-  // Metadata first, then space. If the process dies in between, the table is
-  // gone from the catalog and its pages leak -- recoverable by a future VACUUM.
-  // The reverse order would leave the catalog pointing at freed pages, which is
-  // corruption rather than waste.
-  SLATE_RETURN_IF_ERROR(DeleteRowsFor(oid));
+  const bool permanent = txn == nullptr;
+  if (permanent) txn = CatalogTxn();
+
+  std::vector<index_oid_t> doomed;
+  for (const auto& [index_oid, info] : indexes_) {
+    if (info->table_oid == oid) doomed.push_back(index_oid);
+  }
+  for (const index_oid_t index : doomed) SLATE_RETURN_IF_ERROR(DropIndexLocked(index, txn));
+  SLATE_RETURN_IF_ERROR(DeleteRows(kSysTablesOid, 0, oid, txn));
+  SLATE_RETURN_IF_ERROR(DeleteRows(kSysColumnsOid, 0, oid, txn));
   table->second->heap.reset();
   tables_.erase(table);
   name_index_.erase(indexed);
-  SLATE_RETURN_IF_ERROR(FreeTablePages(first_page));
+  if (permanent) SLATE_RETURN_IF_ERROR(FreeTablePages(first_page));
 
   version_.fetch_add(1, std::memory_order_release);
   return Status::Ok();

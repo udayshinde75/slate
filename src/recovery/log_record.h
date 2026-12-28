@@ -89,6 +89,10 @@ struct LogRecord {
   // forwards to wherever the row moved. A CLR's image is its after image.
   static constexpr uint16_t kBeforeIsForward = 2;
   static constexpr uint16_t kAfterIsForward = 4;
+  // Flag on kNewPage: page_id itself was just allocated to a heap, so redo starts
+  // it empty. A page is reused after a DROP, and the log still holds the rows it
+  // had in its earlier life; without this, redo would bring them back.
+  static constexpr uint16_t kFormatPage = 8;
 
   lsn_t lsn = kInvalidLsn;
   lsn_t prev_lsn = kInvalidLsn;
@@ -104,7 +108,7 @@ struct LogRecord {
 
   RID rid{};                            // data records
   page_id_t page_id = kInvalidPageId;   // kNewPage, kBTreeSmo
-  index_oid_t index_oid = kInvalidTableOid;
+  page_id_t index_root = kInvalidPageId;
   std::vector<std::byte> before_image;  // undo: what to put back
   std::vector<std::byte> after_image;   // redo: what to apply
 
@@ -122,12 +126,13 @@ struct LogRecord {
                           std::span<const std::byte> before);
   static LogRecord LinkPage(txn_id_t txn, lsn_t prev, page_id_t predecessor,
                             page_id_t successor);
+  static LogRecord FormatPage(txn_id_t txn, lsn_t prev, page_id_t page);
 
   // An index entry was added or removed. `page_id` names the leaf, and the
   // key travels in after_image so redo can re-apply it without the tree.
-  static LogRecord IndexInsert(txn_id_t txn, lsn_t prev, index_oid_t index, page_id_t leaf,
+  static LogRecord IndexInsert(txn_id_t txn, lsn_t prev, page_id_t index, page_id_t leaf,
                                std::span<const std::byte> key, RID rid);
-  static LogRecord IndexDelete(txn_id_t txn, lsn_t prev, index_oid_t index, page_id_t leaf,
+  static LogRecord IndexDelete(txn_id_t txn, lsn_t prev, page_id_t index, page_id_t leaf,
                                std::span<const std::byte> key, RID rid);
 
   // A structure-modification operation: a split or a merge.
@@ -138,8 +143,19 @@ struct LogRecord {
   // replays an SMO to completion, and transaction undo skips over it via the
   // CLR chain. The full after-image of the affected page travels in
   // after_image, so replay needs no knowledge of tree shape.
-  static LogRecord BTreeSmo(txn_id_t txn, lsn_t prev, page_id_t page,
-                            std::span<const std::byte> page_image);
+  //
+  // EVERY page the operation touched goes into ONE record. A record is recovered
+  // whole or not at all, so a crash can never leave half a split behind. Each
+  // image in after_image is a page id followed by the page.
+  static LogRecord BTreeSmo(txn_id_t txn, lsn_t prev);
+  void AddPageImage(page_id_t page, std::span<const std::byte> image);
+  [[nodiscard]] size_t PageImageCount() const noexcept;
+  // Precondition: i < PageImageCount().
+  [[nodiscard]] page_id_t PageImageId(size_t i) const;
+  [[nodiscard]] std::span<const std::byte> PageImage(size_t i) const;
+
+  // The pages redo has to look at for this record.
+  [[nodiscard]] std::vector<page_id_t> RedoPages() const;
 
   // Compensation log record: the durable evidence that one undo step happened.
   //

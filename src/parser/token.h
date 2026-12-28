@@ -29,6 +29,7 @@ enum class TokenType : uint16_t {
   kBegin, kCommit, kRollback, kTransaction,
   kPrimary, kForeign, kKey, kUnique, kCheck, kDefault, kReferences, kConstraint,
   kTrue, kFalse, kExplain,
+  kUnion, kIntersect, kExcept, kWith,
   // Type names.
   kInt, kInteger, kBigint, kFloat, kDouble, kBoolean, kVarchar, kText,
   kDate, kTimestamp, kBlob,

@@ -23,6 +23,7 @@
 #include "logical_plan.h"
 
 #include <map>
+#include <optional>
 #include <set>
 #include <memory>
 #include <string>
@@ -36,9 +37,15 @@ struct BoundStatement {
   // Plans for subqueries appearing in this statement. Held here rather than in
   // the BoundExpr because arena nodes must stay trivially destructible.
   std::vector<std::unique_ptr<LogicalOp>> subquery_plans;
+  // Descriptions of queries used as tables. They have columns but no storage.
+  std::vector<std::unique_ptr<TableInfo>> derived_tables;
   std::unique_ptr<LogicalOp> plan;
   std::vector<std::string> output_names;      // column headers for a SELECT
   uint32_t parameter_count = 0;
+  // What the statement touches, which is what has to be locked before it runs.
+  std::set<table_oid_t> tables_read;
+  std::set<table_oid_t> tables_written;
+  bool explain = false;                       // EXPLAIN: show the plan, do not run it
 };
 
 class Binder {
@@ -82,16 +89,58 @@ class Binder {
   };
 
   Result<std::unique_ptr<LogicalOp>> BindStatement(const Statement* statement);
+  // Leaves the result's columns in output_columns_.
   Result<std::unique_ptr<LogicalOp>> BindSelect(const SelectStmt* stmt);
+  Result<std::unique_ptr<LogicalOp>> BindPlainSelect(const SelectStmt* stmt);
+  Result<std::unique_ptr<LogicalOp>> BindSetOperation(const SelectStmt* stmt);
   Result<std::unique_ptr<LogicalOp>> BindInsert(const InsertStmt* stmt);
   Result<std::unique_ptr<LogicalOp>> BindUpdate(const UpdateStmt* stmt);
   Result<std::unique_ptr<LogicalOp>> BindDelete(const DeleteStmt* stmt);
   Result<std::unique_ptr<LogicalOp>> BindCreateTable(const CreateTableStmt* stmt);
   Result<std::unique_ptr<LogicalOp>> BindDropTable(const DropTableStmt* stmt);
   Result<std::unique_ptr<LogicalOp>> BindCreateIndex(const CreateIndexStmt* stmt);
+  Result<std::unique_ptr<LogicalOp>> BindDropIndex(const DropIndexStmt* stmt);
+  Result<std::unique_ptr<LogicalOp>> BindAlterTable(const AlterTableStmt* stmt);
+  // A constant that can be stored in the column.
+  Result<const BoundExpr*> BindDefault(const ColumnDef& def);
   Result<std::unique_ptr<LogicalOp>> BindTransaction(const TransactionStmt* stmt);
 
   Result<std::unique_ptr<LogicalOp>> BindFrom(const TableRef* ref);
+
+  // Everything that belongs to one SELECT. Binding a query inside another swaps
+  // in a fresh one, or the inner query's names, groups and aggregates would mix
+  // with the outer's.
+  struct QueryState {
+    std::vector<ScopeEntry> scope;
+    LogicalAggregate* aggregate = nullptr;
+    std::vector<std::string> group_key_forms;
+    std::vector<std::string> aggregate_forms;
+    std::vector<TypeId> group_key_types;
+    bool in_aggregate_argument = false;
+  };
+  void SwapState(QueryState* other);
+
+  // The link from a subquery to the query around it.
+  struct Correlation {
+    QueryState* outer = nullptr;        // the enclosing query, while it is set aside
+    Correlation* parent = nullptr;      // the enclosing query's own link
+    std::vector<BoundExpr*> values;     // what this one reads from it
+    std::vector<std::string> forms;
+    size_t refs = 0;                    // how often
+  };
+  enum class Nested : uint8_t {
+    kSubquery,   // may read the row of the query around it
+    kDerived,    // may read what the query around it may, but not that query's tables
+    kIsolated,   // sees nothing outside itself
+  };
+  Result<std::unique_ptr<LogicalOp>> BindNested(const SelectStmt* stmt, Nested kind,
+                                                std::vector<Column>* columns,
+                                                std::vector<BoundExpr*>* outer_values = nullptr);
+  // Binds a query as a table called `name` and adds it to the scope.
+  Result<std::unique_ptr<LogicalOp>> BindDerived(const SelectStmt* query, std::string name,
+                                                 std::span<const std::string_view> columns,
+                                                 Nested kind);
+  Status CheckNameIsFree(std::string_view name) const;
 
   // Replaces a scan with an index lookup when the predicate allows it.
   //
@@ -145,7 +194,14 @@ class Binder {
 
   Result<BoundExpr*> BindExpr(const Expr* expr);
   Result<BoundExpr*> BindColumnRef(const ColumnRefExpr* expr);
+  // Null when no table of this query has such a column.
+  Result<BoundColumnRef*> BindLocalColumn(const ColumnRefExpr* expr);
+  // Looks in the enclosing query, or returns `not_found`.
+  Result<BoundExpr*> BindOuterColumn(const ColumnRefExpr* expr, Status not_found);
+  // The column of the one table in scope that `expr` names, if it names one.
+  std::optional<column_id_t> OwnColumn(const Expr* expr, const TableInfo* table) const;
   Result<BoundExpr*> BindFunctionCall(const FunctionCallExpr* expr);
+  Result<BoundExpr*> BindScalarFunction(const FunctionCallExpr* expr);
 
   // Binds an inner SELECT in a FRESH scope, so its names resolve against its
   // own FROM clause rather than the outer query's. Restoring the outer scope
@@ -172,6 +228,23 @@ class Binder {
   [[nodiscard]] static Result<int64_t> ConstantInteger(const BoundExpr* expr);
 
   Result<TableInfo*> ResolveTable(std::string_view name);
+  // As above, but refuses the catalog's own tables: changing one through SQL
+  // would lose or corrupt every table it describes.
+  Result<TableInfo*> ResolveWritableTable(std::string_view name);
+
+  // `ORDER BY 2` and `ORDER BY total` name something in the select list rather
+  // than an expression of their own. Returns what they stand for, or `expr`
+  // itself. `columns_first` is GROUP BY's rule: a real column wins over an alias.
+  Result<const Expr*> ResolveOutputReference(const Expr* expr, const SelectStmt* stmt,
+                                             bool columns_first);
+
+  // Gives a string literal the type of the DATE or TIMESTAMP it is compared with,
+  // so that `day < '2026-01-01'` compares dates.
+  Status ConvertLiteral(TypeId target, BoundExpr* expr) const;
+
+  // True when an expression has the same value for every row, so that it can be
+  // worked out before a scan starts.
+  [[nodiscard]] static bool IsRowIndependent(const BoundExpr* expr);
 
   // Total columns visible in the current scope.
   [[nodiscard]] size_t ScopeWidth() const;
@@ -201,6 +274,10 @@ class Binder {
   Catalog* catalog_;
   bool force_indexes_ = false;
   std::vector<ScopeEntry> scope_;
+
+  std::vector<const CommonTable*> common_tables_;   // WITH entries in effect
+  Correlation* correlation_ = nullptr;
+  std::vector<Column> output_columns_;
 
   // Set while binding a query that groups. When non-null, a bare column
   // reference that is not a grouping key is an ERROR rather than a silent pick

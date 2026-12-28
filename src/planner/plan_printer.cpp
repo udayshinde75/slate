@@ -108,6 +108,31 @@ void PrintBound(const BoundExpr* expr, std::string* out) {
         *out += ' ';
       }
       *out += ToSExpression(subquery->plan);
+      for (const BoundExpr* outer : subquery->outer_values) {
+        *out += " with ";
+        PrintBound(outer, out);
+      }
+      *out += ')';
+      break;
+    }
+    case BoundExprType::kOuterRef: {
+      const auto* outer = static_cast<const BoundOuterRef*>(expr);
+      *out += "(outer " + std::to_string(outer->index) + " " + std::string{outer->name} + ")";
+      break;
+    }
+    case BoundExprType::kFunction: {
+      const auto* function = static_cast<const BoundFunction*>(expr);
+      *out += '(';
+      *out += ScalarFunctionName(function->function);
+      for (const BoundExpr* argument : function->arguments) {
+        *out += ' ';
+        PrintBound(argument, out);
+      }
+      if (function->function == ScalarFunction::kCast) {
+        *out += ' ';
+        *out += TypeName(function->type);
+        if (function->length > 0) *out += "(" + std::to_string(function->length) + ")";
+      }
       *out += ')';
       break;
     }
@@ -144,6 +169,28 @@ void PrintChildren(const LogicalOp* op, std::string* out) {
 }
 
 }  // namespace
+
+const char* ScalarFunctionName(ScalarFunction function) noexcept {
+  switch (function) {
+    case ScalarFunction::kCast:     return "cast";
+    case ScalarFunction::kUpper:    return "upper";
+    case ScalarFunction::kLower:    return "lower";
+    case ScalarFunction::kLength:   return "length";
+    case ScalarFunction::kSubstr:   return "substr";
+    case ScalarFunction::kTrim:     return "trim";
+    case ScalarFunction::kReplace:  return "replace";
+    case ScalarFunction::kAbs:      return "abs";
+    case ScalarFunction::kRound:    return "round";
+    case ScalarFunction::kFloor:    return "floor";
+    case ScalarFunction::kCeil:     return "ceil";
+    case ScalarFunction::kCoalesce: return "coalesce";
+    case ScalarFunction::kNullIf:   return "nullif";
+    case ScalarFunction::kYear:     return "year";
+    case ScalarFunction::kMonth:    return "month";
+    case ScalarFunction::kDay:      return "day";
+  }
+  return "?";
+}
 
 std::string ToSExpression(const BoundExpr* expr) {
   std::string out;
@@ -243,6 +290,16 @@ std::string ToSExpression(const LogicalOp* op) {
     case LogicalOpType::kDistinct:
       out += "(distinct";
       break;
+    case LogicalOpType::kDerived:
+      out += "(derived";
+      break;
+    case LogicalOpType::kSetOp: {
+      const auto* set = static_cast<const LogicalSetOp*>(op);
+      out += '(';
+      out += SetOpName(set->op);
+      if (set->all) out += " ALL";
+      break;
+    }
     case LogicalOpType::kAggregate: {
       const auto* aggregate = static_cast<const LogicalAggregate*>(op);
       out += "(aggregate";
@@ -317,6 +374,14 @@ std::string ToSExpression(const LogicalOp* op) {
     case LogicalOpType::kDropTable:
       out += "(drop-table ";
       out += static_cast<const LogicalDropTable*>(op)->table;
+      break;
+    case LogicalOpType::kAlterTable:
+      out += "(alter-table ";
+      out += static_cast<const LogicalAlterTable*>(op)->table->name;
+      break;
+    case LogicalOpType::kDropIndex:
+      out += "(drop-index ";
+      out += static_cast<const LogicalDropIndex*>(op)->index;
       break;
     case LogicalOpType::kCreateIndex: {
       const auto* create = static_cast<const LogicalCreateIndex*>(op);

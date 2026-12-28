@@ -3,6 +3,7 @@
 #include "../common/macros.h"
 #include "../storage/page/page_layout.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstdlib>
 #include <thread>
@@ -345,6 +346,7 @@ Result<WritePageGuard> BufferPoolManager::FetchPageWrite(page_id_t page_id, Acce
 }
 
 Result<PageGuard> BufferPoolManager::NewPage(PageType type) {
+  SLATE_RETURN_IF_ERROR(ReclaimDeletedPages());
   SLATE_ASSIGN_OR_RETURN(const page_id_t page_id, disk_->AllocatePage(type));
   SLATE_ASSIGN_OR_RETURN(Frame* frame, ShardFor(page_id).AdoptNewPage(page_id));
   return PageGuard{this, frame};
@@ -363,12 +365,45 @@ Status BufferPoolManager::FlushAll() {
   return Status::Ok();
 }
 
+Status BufferPoolManager::DeletePageAfter(page_id_t page, lsn_t lsn) {
+  if (log_flush_ == nullptr) return DeletePage(page);
+  std::lock_guard lock(pending_latch_);
+  pending_frees_.push_back(PendingFree{page, lsn});
+  return Status::Ok();
+}
+
+Status BufferPoolManager::ReclaimDeletedPages() {
+  if (log_flush_ == nullptr) return Status::Ok();
+  std::vector<PendingFree> ready;
+  {
+    std::lock_guard lock(pending_latch_);
+    if (pending_frees_.empty()) return Status::Ok();
+    // An LSN is the record's first byte, so its record is durable once the log
+    // is durable past it.
+    const lsn_t durable = log_flush_->GetFlushedLsn();
+    const auto keep = std::partition(pending_frees_.begin(), pending_frees_.end(),
+                                     [&](const PendingFree& f) { return f.lsn >= durable; });
+    ready.assign(keep, pending_frees_.end());
+    pending_frees_.erase(keep, pending_frees_.end());
+  }
+  for (size_t i = 0; i < ready.size(); ++i) {
+    // A reader may still hold the page. It will let go; try again next time.
+    if (ShardFor(ready[i].page).Evict(ready[i].page).ok()) {
+      SLATE_RETURN_IF_ERROR(disk_->DeallocatePage(ready[i].page));
+    } else {
+      SLATE_RETURN_IF_ERROR(DeletePageAfter(ready[i].page, ready[i].lsn));
+    }
+  }
+  return Status::Ok();
+}
+
 Status BufferPoolManager::DeletePage(page_id_t page_id) {
   SLATE_RETURN_IF_ERROR(ShardFor(page_id).Evict(page_id));
   return disk_->DeallocatePage(page_id);
 }
 
 void BufferPoolManager::set_log(LogFlushInterface* log) {
+  log_flush_ = log;
   for (auto& shard : shards_) shard->set_log(log);
 }
 
