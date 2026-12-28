@@ -49,6 +49,7 @@ class Database {
   Status Close();
 
   [[nodiscard]] Engine* engine() const noexcept { return engine_.get(); }
+  [[nodiscard]] txn_id_t next_txn_id() const noexcept { return transactions_->next_txn_id(); }
 
  private:
   Database() = default;

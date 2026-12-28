@@ -17,6 +17,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "api/database.h"
 #include "engine/engine.h"
 #include "index/b_plus_tree.h"
 
@@ -343,6 +344,67 @@ TEST_F(IndexCrashTest, CreatedTableSurvivesACrash) {
   ASSERT_TRUE(tuple.ok());
   EXPECT_TRUE(fresh->heap->InsertTuple(tuple.value()).ok())
       << "the recovered table's heap is unusable";
+}
+
+
+// CREATE INDEX itself, crashing before anything is checkpointed.
+//
+// The tests above create their index and then CLOSE the database, which writes
+// the root page out and hides whether creating it was ever logged. It was not:
+// any CREATE INDEX followed by a crash left a database that refused to open.
+TEST_F(IndexCrashTest, IndexesCreatedThroughSqlSurviveACrash) {
+  constexpr int kRows = 1500;   // several leaves, so both trees split their root
+  const pid_t pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    auto database = Database::Open(db_);
+    if (!database.ok()) ::_exit(20);
+    auto connection = database.value()->Connect();
+    if (!connection.ok()) ::_exit(21);
+    std::string rows;
+    for (int i = 0; i < kRows; ++i) {
+      if (i > 0) rows += ", ";
+      rows += "(" + std::to_string(i) + ", " + std::to_string(i % 3) + ")";
+    }
+    for (const std::string& sql : {
+             std::string{"CREATE TABLE t (id INTEGER, v INTEGER)"},
+             std::string{"CREATE UNIQUE INDEX t_id ON t (id)"},   // maintained row by row
+             "INSERT INTO t VALUES " + rows,
+             std::string{"CREATE INDEX t_v ON t (v)"},            // backfilled, with duplicates
+             std::string{"CREATE TABLE untouched (n INTEGER)"},
+             std::string{"CREATE INDEX untouched_n ON untouched (n)"},   // never written to
+             // LAST, so the log ends in an ordinary index insert. Ending in a
+             // page image instead hid that undo choked on exactly this record.
+             "INSERT INTO t VALUES (" + std::to_string(kRows) + ", 1)",
+         }) {
+      if (!connection.value()->Execute(sql).ok()) ::_exit(22);
+    }
+    ::kill(::getpid(), SIGKILL);
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFSIGNALED(status)) << "child exited " << WEXITSTATUS(status);
+
+  auto database = Database::Open(db_);
+  ASSERT_TRUE(database.ok()) << database.status().ToString();
+  auto connection = database.value()->Connect();
+  ASSERT_TRUE(connection.ok());
+
+  // ORDER BY ... LIMIT walks the whole index, so a missing entry is a missing row.
+  for (const std::string sql : {"SELECT id, v FROM t ORDER BY id LIMIT 9999",
+                                "SELECT id, v FROM t ORDER BY v LIMIT 9999"}) {
+    auto plan = connection.value()->Explain(sql);
+    ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+    ASSERT_NE(plan.value().find("index-scan"), std::string::npos) << plan.value();
+    auto result = connection.value()->Execute(sql);
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    EXPECT_EQ(result.value().rows.size(), static_cast<size_t>(kRows) + 1) << sql;
+  }
+  // An index that never held anything must still be a usable empty tree.
+  ASSERT_TRUE(connection.value()->Execute("INSERT INTO untouched VALUES (7), (7)").ok());
+  auto found = connection.value()->Execute("SELECT n FROM untouched ORDER BY n LIMIT 10");
+  ASSERT_TRUE(found.ok()) << found.status().ToString();
+  EXPECT_EQ(found.value().rows.size(), 2u);
 }
 
 }  // namespace

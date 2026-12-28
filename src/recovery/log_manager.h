@@ -42,6 +42,11 @@ struct LogManagerOptions {
   size_t buffer_bytes = 1u << 20;   // per buffer; there are two
   uint32_t group_commit_us = 500;   // 0 disables batching (sync per commit)
   SyncMode sync_mode = SyncMode::kFull;
+
+  // Look for a half-written record at the end of an existing log, and cut it off.
+  // It means reading the whole log, so the Engine asks for it only after an
+  // unclean shutdown. On by default, because skipping it wrongly loses data.
+  bool trim_torn_tail = true;
 };
 
 struct LogStats {
@@ -88,8 +93,8 @@ class LogManager final : public LogFlushInterface {
   }
 
   // Sequential scan from `start` to the end of the log. Stops cleanly at the
-  // first record that fails to decode, which is exactly what a crash leaves
-  // behind -- a partially written tail. Phase 7's analysis pass runs on this.
+  // first record that fails to decode. Open() has cut off whatever a crash left
+  // half-written, so nothing appended since lies beyond that point.
   [[nodiscard]] Result<std::vector<LogRecord>> ReadFrom(lsn_t start) const;
 
   Status Close();
@@ -99,6 +104,10 @@ class LogManager final : public LogFlushInterface {
   LogManager() = default;
   Status WriteWalHeader();
   Status ValidateWalHeader(uint64_t file_size);
+  // The offset just past the last readable record in a log of `file_size` bytes.
+  Result<uint64_t> FindEndOfRecords(uint64_t file_size) const;
+  // Cuts off what lies beyond it, and returns the new size.
+  Result<uint64_t> TrimTornTail(uint64_t file_size);
   void WriterLoop(std::stop_token stop);
   // Precondition: append_latch_ held. Swaps buffers and writes the full one.
   Status FlushLocked(std::unique_lock<std::mutex>& lock);
@@ -123,6 +132,9 @@ class LogManager final : public LogFlushInterface {
   std::vector<std::byte> staging_;       // writer drains this
   uint64_t active_base_lsn_ = 0;         // file offset of active_[0]
   bool flush_in_progress_ = false;
+  // Once a flush fails, every later one fails with the same error, until the log
+  // is reopened. The lost buffer leaves a hole, and recovery stops at a hole: a
+  // commit written beyond it would be reported durable and then never recovered.
   Status last_flush_status_;
   uint64_t pending_records_ = 0;
 

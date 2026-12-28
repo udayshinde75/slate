@@ -357,7 +357,7 @@ Status DiskManager::Close() {
   if (closed_) return Status::Ok();
   {
     std::lock_guard lock(alloc_latch_);
-    header_.set_clean_shutdown(true);
+    header_.set_clean_shutdown(clean_on_close_);
     SLATE_RETURN_IF_ERROR(WriteHeaderLocked());
   }
   closed_ = true;

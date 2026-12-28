@@ -360,10 +360,17 @@ Status SlottedPage::RedoPlaceAt(slot_id_t slot, std::span<const std::byte> paylo
   }
 
   if (ContiguousFreeSpace() < len) {
-    Compact();
-    if (ContiguousFreeSpace() < len) {
+    // The slot's old extent counts as free, as it does in Update(): otherwise a
+    // row that grew on a nearly full page would fit when it was written and not
+    // when it is replayed. Checked first, so a refusal leaves the page as it was.
+    const bool live = state == SlotState::kNormal || state == SlotState::kForwarded;
+    const size_t reclaimable = static_cast<size_t>(ContiguousFreeSpace()) + FragmentedBytes() +
+                               (live ? Length(slot) : 0u);
+    if (reclaimable < len) {
       return Status::OutOfRange("no room to redo a payload of " + std::to_string(len) + " bytes");
     }
+    SetSlot(slot, 0, 0, SlotState::kTombstone);
+    Compact();
   }
   const uint16_t offset = static_cast<uint16_t>(free_ptr() - len);
   std::memcpy(mutable_page_.data() + offset, payload.data(), payload.size());
@@ -371,6 +378,16 @@ Status SlottedPage::RedoPlaceAt(slot_id_t slot, std::span<const std::byte> paylo
   SetSlot(slot, offset, len, SlotState::kNormal);
 
   SLATE_DEBUG_INVARIANT(Validate().ok(), "slotted page corrupted by RedoPlaceAt");
+  return Status::Ok();
+}
+
+Status SlottedPage::RedoForwardAt(slot_id_t slot, std::span<const std::byte> encoded_rid) {
+  if (encoded_rid.size() != RID::kEncodedSize) {
+    return Status::Corruption("a forward pointer of " + std::to_string(encoded_rid.size()) +
+                              " bytes is not a RID");
+  }
+  SLATE_RETURN_IF_ERROR(RedoPlaceAt(slot, encoded_rid));
+  SetSlot(slot, LoadU16(SlotAt(slot)), RID::kEncodedSize, SlotState::kForwarded);
   return Status::Ok();
 }
 

@@ -102,6 +102,7 @@ class Catalog {
                                  bool is_unique = true, bool is_primary = false);
 
   [[nodiscard]] IndexInfo* GetIndex(std::string_view name);
+  [[nodiscard]] IndexInfo* GetIndex(index_oid_t oid);
   [[nodiscard]] std::vector<IndexInfo*> GetTableIndexes(table_oid_t table);
 
   // Records a new root after a root split.

@@ -2,6 +2,7 @@
 
 #include "../common/macros.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace slate {

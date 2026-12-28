@@ -41,6 +41,8 @@ Result<AnalysisResult> RecoveryManager::Analyze(lsn_t begin_checkpoint_lsn) {
   result.end_of_log = log_->GetFlushedLsn();
 
   for (const LogRecord& record : records) {
+    result.max_txn_id = std::max(result.max_txn_id, record.txn_id);
+
     // The catalog's own writes are never rolled back: nobody aborts the
     // existence of a table. Recording them as committed keeps undo away from
     // them, and keeps redo replaying them like any other change.
@@ -48,14 +50,21 @@ Result<AnalysisResult> RecoveryManager::Analyze(lsn_t begin_checkpoint_lsn) {
       TxnTableEntry& entry = result.txn_table[record.txn_id];
       entry.txn_id = record.txn_id;
       entry.outcome = TxnOutcome::kCommitted;
-      if (IsRedoable(record.type) && record.page_id != kInvalidPageId) {
+      if (record.NeedsRedo()) {
         result.dirty_pages.try_emplace(record.page_id, record.lsn);
       }
       continue;
     }
 
+    // A record written outside any transaction has no transaction to roll back.
+    // Entering it in the table would invent one, "txn 0", that never commits and
+    // is therefore always a loser. Index maintenance logs this way, so undo used
+    // to be handed an INDEX-INSERT it cannot reverse and recovery failed. Redo
+    // still applies these: only the dirty page table below concerns them.
+    const bool transactional = record.txn_id != kInvalidTxnId;
+
     // --- transaction table -------------------------------------------------
-    switch (record.type) {
+    if (transactional) switch (record.type) {
       case LogRecordType::kTxnEnd:
         // The transaction is fully resolved -- committed or rolled back and
         // logged as such. Recovery owes it nothing.
@@ -98,7 +107,7 @@ Result<AnalysisResult> RecoveryManager::Analyze(lsn_t begin_checkpoint_lsn) {
     // move it earlier, and must not move it later: recLSN has to stay the
     // earliest change that might still be missing from disk, or redo would skip
     // work it needs to do.
-    if (IsRedoable(record.type) && record.page_id != kInvalidPageId) {
+    if (record.NeedsRedo()) {
       result.dirty_pages.try_emplace(record.page_id, record.lsn);
     }
   }
@@ -132,6 +141,36 @@ std::string RedoStats::ToString() const {
          std::to_string(skipped_missing_page) + ")";
 }
 
+namespace {
+// Makes a slot hold what a log record says it held: a row, a forward pointer, or
+// -- when there is no image -- nothing. The last is what the CLR for an undone
+// INSERT carries; placing its empty image as a row would leave a live row of zero
+// bytes, which the next scan cannot decode.
+Status PlaceSlotImage(SlottedPage& page, slot_id_t slot, std::span<const std::byte> image,
+                      bool is_forward) {
+  if (image.empty()) return page.RedoDeleteAt(slot);
+  return is_forward ? page.RedoForwardAt(slot, image) : page.RedoPlaceAt(slot, image);
+}
+}  // namespace
+
+Result<LogRecord> UndoHeapRecord(const LogRecord& record, lsn_t prev_lsn,
+                                 std::span<std::byte> page_bytes) {
+  if (record.type != LogRecordType::kInsert && record.type != LogRecordType::kUpdate &&
+      record.type != LogRecordType::kDelete) {
+    return Status::Internal("undoable record with no undo handler: " +
+                            std::string{LogRecordTypeName(record.type)});
+  }
+  // An INSERT has no before image, which is exactly right: nothing was there. The
+  // CLR carries whatever the slot now holds, so redoing it repeats this step.
+  const bool forward = (record.flags & LogRecord::kBeforeIsForward) != 0;
+  SlottedPage page{page_bytes};
+  SLATE_RETURN_IF_ERROR(PlaceSlotImage(page, record.rid.slot_id, record.before_image, forward));
+  LogRecord clr = LogRecord::Clr(record.txn_id, prev_lsn, record.rid, record.prev_lsn,
+                                 record.before_image);
+  if (forward) clr.flags |= LogRecord::kAfterIsForward;
+  return clr;
+}
+
 Result<RedoStats> RecoveryManager::Redo(const AnalysisResult& analysis) {
   SLATE_CHECK(log_ != nullptr && pool_ != nullptr, "redo needs a log and a buffer pool");
 
@@ -141,7 +180,7 @@ Result<RedoStats> RecoveryManager::Redo(const AnalysisResult& analysis) {
   SLATE_ASSIGN_OR_RETURN(std::vector<LogRecord> records, log_->ReadFrom(analysis.redo_lsn));
 
   for (const LogRecord& record : records) {
-    if (!IsRedoable(record.type) || record.page_id == kInvalidPageId) continue;
+    if (!record.NeedsRedo()) continue;
     ++stats.records_examined;
 
     // Filter 1: the page was not dirty at the crash, so every change to it had
@@ -217,7 +256,8 @@ Result<RedoStats> RecoveryManager::Redo(const AnalysisResult& analysis) {
       case LogRecordType::kUpdate:
       case LogRecordType::kClr: {
         SlottedPage page{bytes};
-        applied = page.RedoPlaceAt(record.rid.slot_id, record.after_image);
+        applied = PlaceSlotImage(page, record.rid.slot_id, record.after_image,
+                                 (record.flags & LogRecord::kAfterIsForward) != 0);
         break;
       }
       case LogRecordType::kDelete: {
@@ -350,6 +390,22 @@ Result<UndoStats> RecoveryManager::Undo(const AnalysisResult& analysis) {
       continue;
     }
 
+    // Index changes are reversed through the tree, which latches and logs its own
+    // pages, so they take none of the heap path below. The CLR names no page: it
+    // only records that this step is done. A crash between the two repeats the
+    // step, which is harmless -- see Engine::UndoIndexRecord.
+    if (index_undo_ != nullptr && (record.type == LogRecordType::kIndexInsert ||
+                                   record.type == LogRecordType::kIndexDelete)) {
+      SLATE_RETURN_IF_ERROR(index_undo_(record));
+      ++stats.records_undone;
+      LogRecord clr = LogRecord::Clr(record.txn_id, chain_head[record.txn_id], RID{},
+                                     record.prev_lsn, {});
+      SLATE_ASSIGN_OR_RETURN(chain_head[record.txn_id], log_->Append(clr));
+      ++stats.clrs_written;
+      if (record.prev_lsn != kInvalidLsn) pending.push(record.prev_lsn);
+      continue;
+    }
+
     auto guard = pool_->FetchPageWrite(record.rid.page_id, AccessType::kLookup);
     if (!guard.ok()) {
       if (guard.status().code() == StatusCode::kOutOfRange ||
@@ -360,33 +416,12 @@ Result<UndoStats> RecoveryManager::Undo(const AnalysisResult& analysis) {
       return std::move(guard).status();
     }
     auto bytes = guard.value().mutable_data();
-    SlottedPage page{bytes};
-
-    // Apply the inverse. The CLR carries whatever the page now holds, so that
-    // redoing the CLR reproduces the compensation exactly.
-    Status applied;
-    std::vector<std::byte> compensation;
-    switch (record.type) {
-      case LogRecordType::kInsert:
-        applied = page.RedoDeleteAt(record.rid.slot_id);
-        break;
-      case LogRecordType::kUpdate:
-      case LogRecordType::kDelete:
-        applied = page.RedoPlaceAt(record.rid.slot_id, record.before_image);
-        compensation = record.before_image;
-        break;
-      default:
-        applied = Status::Internal("undoable record with no undo handler: " +
-                                   std::string{LogRecordTypeName(record.type)});
-        break;
-    }
-    SLATE_RETURN_IF_ERROR(applied);
+    SLATE_ASSIGN_OR_RETURN(LogRecord clr,
+                           UndoHeapRecord(record, chain_head[record.txn_id], bytes));
     ++stats.records_undone;
 
     // Log the compensation BEFORE releasing the page, and stamp its LSN, so a
     // crash here leaves the page and the log agreeing.
-    LogRecord clr = LogRecord::Clr(record.txn_id, chain_head[record.txn_id], record.rid,
-                                   record.prev_lsn, compensation);
     SLATE_ASSIGN_OR_RETURN(const lsn_t clr_lsn, log_->Append(clr));
     chain_head[record.txn_id] = clr_lsn;
     ++stats.clrs_written;

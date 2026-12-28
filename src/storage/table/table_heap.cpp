@@ -193,27 +193,86 @@ Result<Tuple> TableHeap::GetTuple(RID rid, TxnContext* txn) const {
   return result;
 }
 
+// What a slot holds now, as undo will need it: a row, or a forward pointer.
+Result<TableHeap::SlotImage> TableHeap::CaptureSlot(ConstSlottedPage page, slot_id_t slot) {
+  SlotImage image;
+  if (page.State(slot) == SlotState::kForwarded) {
+    SLATE_ASSIGN_OR_RETURN(const RID target, page.Forward(slot));
+    image.bytes.resize(RID::kEncodedSize);
+    target.Encode(image.bytes.data());
+    image.is_forward = true;
+    return image;
+  }
+  SLATE_ASSIGN_OR_RETURN(const auto bytes, page.Get(slot));
+  image.bytes.assign(bytes.begin(), bytes.end());
+  return image;
+}
+
+// The three physical steps every update and delete is made of. Each changes one
+// slot on one page and logs it with a before image, so undoing them in reverse
+// order restores a row however many pages it has moved across.
+Status TableHeap::OverwriteSlot(std::span<std::byte> page_bytes, RID rid,
+                                std::span<const std::byte> payload, TxnContext* txn) {
+  SlottedPage page{page_bytes};
+  SLATE_ASSIGN_OR_RETURN(const SlotImage before, CaptureSlot(page, rid.slot_id));
+  SLATE_RETURN_IF_ERROR(page.Update(rid.slot_id, payload));
+  return LogAndStamp(LogRecord::Update(txn ? txn->txn_id : kInvalidTxnId,
+                                       txn ? txn->prev_lsn : kInvalidLsn, rid, before.bytes,
+                                       payload),
+                     txn, page_bytes, rid.page_id);
+}
+
+Status TableHeap::ForwardSlot(RID rid, RID target, TxnContext* txn) {
+  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(rid.page_id, AccessType::kLookup));
+  SlottedPage page{guard.mutable_data()};
+  SLATE_ASSIGN_OR_RETURN(const SlotImage before, CaptureSlot(page, rid.slot_id));
+  SLATE_RETURN_IF_ERROR(page.SetForward(rid.slot_id, target));
+
+  std::byte encoded[RID::kEncodedSize];
+  target.Encode(encoded);
+  LogRecord record = LogRecord::Update(txn ? txn->txn_id : kInvalidTxnId,
+                                       txn ? txn->prev_lsn : kInvalidLsn, rid, before.bytes,
+                                       encoded);
+  record.flags |= LogRecord::kAfterIsForward;
+  if (before.is_forward) record.flags |= LogRecord::kBeforeIsForward;
+  return LogAndStamp(std::move(record), txn, guard.mutable_data(), rid.page_id);
+}
+
+Status TableHeap::VacateSlot(RID rid, TxnContext* txn) {
+  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(rid.page_id, AccessType::kLookup));
+  SlottedPage page{guard.mutable_data()};
+  SLATE_ASSIGN_OR_RETURN(const SlotImage before, CaptureSlot(page, rid.slot_id));
+  SLATE_RETURN_IF_ERROR(page.Delete(rid.slot_id));
+  LogRecord record = LogRecord::Delete(txn ? txn->txn_id : kInvalidTxnId,
+                                       txn ? txn->prev_lsn : kInvalidLsn, rid, before.bytes);
+  if (before.is_forward) record.flags |= LogRecord::kBeforeIsForward;
+  return LogAndStamp(std::move(record), txn, guard.mutable_data(), rid.page_id);
+}
+
 Status TableHeap::UpdateTuple(RID rid, TupleRef tuple, TxnContext* txn) {
   if (!rid.IsValid()) return Status::InvalidArgument("invalid RID");
   if (tuple.size() > kSlotLengthMask) return Status::OutOfRange("tuple too large for a page");
 
   SLATE_RETURN_IF_ERROR(LockForWrite(txn, rid));
 
-  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(rid.page_id, AccessType::kLookup));
-  SlottedPage page{guard.mutable_data()};
-
-  if (rid.slot_id >= page.slot_count()) return Status::NotFound("no such slot");
-  const SlotState state = page.State(rid.slot_id);
-  if (state == SlotState::kEmpty || state == SlotState::kTombstone) {
-    return Status::NotFound("row " + rid.ToString() + " does not exist");
-  }
-
-  // Capture the before-image while the row is still intact: undo needs it, and
-  // after the update it is gone.
-  Tuple before;
-  if (txn != nullptr && state == SlotState::kNormal) {
-    SLATE_ASSIGN_OR_RETURN(auto existing, page.Get(rid.slot_id));
-    before = Tuple::Copy(existing);
+  // Where the row's bytes are now, when that is not at `rid`.
+  RID old_target{};
+  {
+    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(rid.page_id, AccessType::kLookup));
+    ConstSlottedPage page{guard.data()};
+    if (rid.slot_id >= page.slot_count()) return Status::NotFound("no such slot");
+    const SlotState state = page.State(rid.slot_id);
+    if (state == SlotState::kEmpty || state == SlotState::kTombstone) {
+      return Status::NotFound("row " + rid.ToString() + " does not exist");
+    }
+    if (state == SlotState::kForwarded) {
+      SLATE_ASSIGN_OR_RETURN(old_target, page.Forward(rid.slot_id));
+    } else {
+      const Status in_place = OverwriteSlot(guard.mutable_data(), rid, tuple.bytes(), txn);
+      if (in_place.code() != StatusCode::kOutOfRange) return in_place;   // done, or a real error
+    }
+    // The latch ends here. What follows may need this very page, as the target or
+    // as the place an insert chooses, and re-entering a held latch deadlocks.
   }
 
   // Every physical copy of a forwarded row must carry kFlagForwardTarget, or a
@@ -227,84 +286,36 @@ Status TableHeap::UpdateTuple(RID rid, TupleRef tuple, TxnContext* txn) {
     marked.SetHeader(h);
   }
 
-  if (state == SlotState::kForwarded) {
-    // Already living elsewhere. Try to update the target in place; if it no
-    // longer fits, place a fresh copy and re-point THIS slot at it, so the
-    // chain stays exactly one hop long.
-    SLATE_ASSIGN_OR_RETURN(const RID target, page.Forward(rid.slot_id));
-
-    if (target.page_id == rid.page_id) {
-      // The target lives on this very page. Re-fetching a write latch we
-      // already hold would deadlock on the page's shared_mutex, so operate
-      // through the guard in hand.
-      Status in_place = page.Update(target.slot_id, marked.bytes());
-      if (in_place.ok()) return Status::Ok();
-      if (in_place.code() != StatusCode::kOutOfRange) return in_place;
-      SLATE_RETURN_IF_ERROR(page.Delete(target.slot_id));
-    } else {
-      SLATE_ASSIGN_OR_RETURN(auto tguard, pool_->FetchPageWrite(target.page_id));
-      SlottedPage tpage{tguard.mutable_data()};
-      Status in_place = tpage.Update(target.slot_id, marked.bytes());
-      if (in_place.ok()) return Status::Ok();
-      if (in_place.code() != StatusCode::kOutOfRange) return in_place;
-      SLATE_RETURN_IF_ERROR(tpage.Delete(target.slot_id));
-    }
-
-    // Release before inserting: InsertTuple may need to latch this same page.
-    guard.Drop();
-    SLATE_ASSIGN_OR_RETURN(const RID relocated, InsertTuple(marked));
-    SLATE_ASSIGN_OR_RETURN(auto reguard, pool_->FetchPageWrite(rid.page_id));
-    SlottedPage repage{reguard.mutable_data()};
-    return repage.SetForward(rid.slot_id, relocated);
+  if (old_target.IsValid()) {
+    SLATE_ASSIGN_OR_RETURN(auto guard,
+                           pool_->FetchPageWrite(old_target.page_id, AccessType::kLookup));
+    const Status in_place = OverwriteSlot(guard.mutable_data(), old_target, marked.bytes(), txn);
+    if (in_place.code() != StatusCode::kOutOfRange) return in_place;
   }
 
-  Status in_place = page.Update(rid.slot_id, tuple.bytes());
-  if (in_place.ok()) {
-    return LogAndStamp(LogRecord::Update(txn ? txn->txn_id : kInvalidTxnId,
-                                         txn ? txn->prev_lsn : kInvalidLsn, rid,
-                                         before.bytes(), tuple.bytes()),
-                       txn, guard.mutable_data(), rid.page_id);
-  }
-  if (in_place.code() != StatusCode::kOutOfRange) return in_place;
-
-  // Does not fit here. Move it and leave a forward pointer, which is what keeps
-  // `rid` -- and every index entry holding it -- valid.
-  //
-  // Release this page's latch before inserting: InsertTuple may need to latch
-  // this very page, and re-entering a held write latch would self-deadlock.
-  guard.Drop();
-  SLATE_ASSIGN_OR_RETURN(const RID relocated, InsertTuple(marked));
-
-  SLATE_ASSIGN_OR_RETURN(auto reguard, pool_->FetchPageWrite(rid.page_id));
-  SlottedPage repage{reguard.mutable_data()};
-  return repage.SetForward(rid.slot_id, relocated);
+  // Does not fit where it is. Move it and leave a forward pointer, which is what
+  // keeps `rid` -- and every index entry holding it -- valid. Re-pointing `rid`
+  // rather than the old copy keeps the chain exactly one hop long.
+  SLATE_ASSIGN_OR_RETURN(const RID relocated, InsertTuple(marked, txn));
+  SLATE_RETURN_IF_ERROR(ForwardSlot(rid, relocated, txn));
+  return old_target.IsValid() ? VacateSlot(old_target, txn) : Status::Ok();
 }
 
 Status TableHeap::DeleteTuple(RID rid, TxnContext* txn) {
   if (!rid.IsValid()) return Status::InvalidArgument("invalid RID");
   SLATE_RETURN_IF_ERROR(LockForWrite(txn, rid));
 
-  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(rid.page_id, AccessType::kLookup));
-  SlottedPage page{guard.mutable_data()};
-
-  if (rid.slot_id >= page.slot_count()) return Status::NotFound("no such slot");
-  if (page.State(rid.slot_id) == SlotState::kForwarded) {
-    SLATE_ASSIGN_OR_RETURN(const RID target, page.Forward(rid.slot_id));
-    SLATE_RETURN_IF_ERROR(page.Delete(rid.slot_id));
-    SLATE_ASSIGN_OR_RETURN(auto tguard, pool_->FetchPageWrite(target.page_id));
-    SlottedPage tpage{tguard.mutable_data()};
-    return tpage.Delete(target.slot_id);
+  RID target{};
+  {
+    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(rid.page_id, AccessType::kLookup));
+    ConstSlottedPage page{guard.data()};
+    if (rid.slot_id >= page.slot_count()) return Status::NotFound("no such slot");
+    if (page.State(rid.slot_id) == SlotState::kForwarded) {
+      SLATE_ASSIGN_OR_RETURN(target, page.Forward(rid.slot_id));
+    }
   }
-
-  Tuple before;
-  if (txn != nullptr) {
-    SLATE_ASSIGN_OR_RETURN(auto existing, page.Get(rid.slot_id));
-    before = Tuple::Copy(existing);
-  }
-  SLATE_RETURN_IF_ERROR(page.Delete(rid.slot_id));
-  return LogAndStamp(LogRecord::Delete(txn ? txn->txn_id : kInvalidTxnId,
-                                       txn ? txn->prev_lsn : kInvalidLsn, rid, before.bytes()),
-                     txn, guard.mutable_data(), rid.page_id);
+  SLATE_RETURN_IF_ERROR(VacateSlot(rid, txn));
+  return target.IsValid() ? VacateSlot(target, txn) : Status::Ok();
 }
 
 Result<uint64_t> TableHeap::CountTuples() const {

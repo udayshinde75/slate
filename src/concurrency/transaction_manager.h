@@ -18,6 +18,7 @@
 
 #include "../buffer/buffer_pool_manager.h"
 #include "../recovery/log_manager.h"
+#include "../recovery/recovery_manager.h"
 #include "lock_manager.h"
 #include "transaction.h"
 
@@ -56,12 +57,22 @@ class TransactionManager {
   // transaction, never both and never twice.
   Status Abort(Transaction* txn);
 
+  // Undoes everything the transaction did after `savepoint` -- a value its
+  // context().prev_lsn once held -- and leaves it open. This is how one failed
+  // statement is taken back without losing the statements before it.
+  Status RollbackTo(Transaction* txn, lsn_t savepoint);
+
+  // How to reverse an index change; the same handler recovery is given, so a
+  // live rollback and a crash rollback cannot diverge. Without one, rolling back
+  // a transaction that changed an index is an error.
+  void set_index_undo(RecoveryManager::IndexUndoFn fn) { index_undo_ = std::move(fn); }
+
   [[nodiscard]] Transaction* Get(txn_id_t id);
   [[nodiscard]] size_t active_count() const;
   [[nodiscard]] TxnStats stats() const;
 
-  // The id the next transaction will receive; persisted at checkpoint so ids
-  // never repeat across restarts.
+  // The id the next transaction will receive. Seeded by the Engine from the last
+  // session's value, because ids must never repeat while the log remembers them.
   [[nodiscard]] txn_id_t next_txn_id() const noexcept {
     return next_txn_id_.load(std::memory_order_acquire);
   }
@@ -70,13 +81,18 @@ class TransactionManager {
   }
 
  private:
-  Status RollbackChain(Transaction* txn);
+  // Walks back from the newest record to `stop`, or to BEGIN if that is invalid.
+  Status RollbackChain(Transaction* txn, lsn_t stop);
 
   LockManager* locks_;
   LogManager* log_;
   BufferPoolManager* pool_;
 
-  std::atomic<txn_id_t> next_txn_id_{1};
+  RecoveryManager::IndexUndoFn index_undo_;
+
+  // Above the catalog's reserved id. Recovery treats that one as permanently
+  // committed, so a user transaction holding it could never be rolled back.
+  std::atomic<txn_id_t> next_txn_id_{kFirstUserTxnId};
   mutable std::mutex latch_;
   std::unordered_map<txn_id_t, std::unique_ptr<Transaction>> active_;
 

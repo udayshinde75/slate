@@ -426,6 +426,12 @@ IndexInfo* Catalog::GetIndex(std::string_view name) {
   return found == indexes_.end() ? nullptr : found->second.get();
 }
 
+IndexInfo* Catalog::GetIndex(index_oid_t oid) {
+  std::shared_lock lock(latch_);
+  auto found = indexes_.find(oid);
+  return found == indexes_.end() ? nullptr : found->second.get();
+}
+
 std::vector<IndexInfo*> Catalog::GetTableIndexes(table_oid_t table) {
   std::shared_lock lock(latch_);
   std::vector<IndexInfo*> out;

@@ -4,6 +4,7 @@
 #include "../common/macros.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <utility>
 
@@ -23,7 +24,7 @@ Result<std::unique_ptr<LogManager>> LogManager::Open(const std::filesystem::path
   OpenFlags flags = OpenFlags::kRead | OpenFlags::kWrite;
   if (!existed) flags = flags | OpenFlags::kCreate;
   SLATE_ASSIGN_OR_RETURN(log->file_, FileHandle::Open(path, flags));
-  SLATE_ASSIGN_OR_RETURN(const uint64_t size, log->file_.Size());
+  SLATE_ASSIGN_OR_RETURN(uint64_t size, log->file_.Size());
 
   if (!existed || size < kWalHeaderSize) {
     SLATE_RETURN_IF_ERROR(log->WriteWalHeader());
@@ -35,8 +36,12 @@ Result<std::unique_ptr<LogManager>> LogManager::Open(const std::filesystem::path
     log->flushed_lsn_.store(kWalHeaderSize, std::memory_order_release);
   } else {
     SLATE_RETURN_IF_ERROR(log->ValidateWalHeader(size));
-    // Append at the end. A torn tail from a crash is left in place: ReadFrom
-    // stops at the first record that fails to decode, and phase 7 truncates.
+    // Append at the end -- of the RECORDS, not of the file. ReadFrom stops at the
+    // first record that fails to decode, so anything appended after a torn one
+    // would be written, synced, reported durable, and never read again.
+    if (options.trim_torn_tail) {
+      SLATE_ASSIGN_OR_RETURN(size, log->TrimTornTail(size));
+    }
     log->next_lsn_.store(size, std::memory_order_release);
     log->flushed_lsn_.store(size, std::memory_order_release);
   }
@@ -80,6 +85,49 @@ Status LogManager::ValidateWalHeader(uint64_t file_size) {
   return Status::Ok();
 }
 
+Result<uint64_t> LogManager::FindEndOfRecords(uint64_t file_size) const {
+  // In windows rather than one read: this log is never truncated from the front,
+  // so it can be far larger than anything worth holding in memory.
+  constexpr uint64_t kWindow = 2 * uint64_t{LogRecord::kMaxRecordSize};
+  std::vector<std::byte> buffer;
+  uint64_t end = kWalHeaderSize;
+  while (end < file_size) {
+    buffer.resize(static_cast<size_t>(std::min(kWindow, file_size - end)));
+    SLATE_RETURN_IF_ERROR(file_.ReadAt(end, buffer));
+    size_t pos = 0;
+    while (pos < buffer.size()) {
+      const auto record = LogRecord::Decode(std::span{buffer}.subspan(pos));
+      if (!record.ok()) break;
+      pos += record.value().EncodedSize();
+    }
+    // A window holds any single record twice over, so one that begins with an
+    // unreadable record really is the end, not a record cut by the window.
+    if (pos == 0) break;
+    end += pos;
+  }
+  return end;
+}
+
+Result<uint64_t> LogManager::TrimTornTail(uint64_t file_size) {
+  SLATE_ASSIGN_OR_RETURN(const uint64_t end, FindEndOfRecords(file_size));
+  if (end == file_size) return file_size;
+
+  // Cutting is safe because nothing past the damage was ever acknowledged. One
+  // buffer is written at a time, and a commit waits for its own, so all of it
+  // belongs to the one write the crash interrupted -- which bounds its size. More
+  // than that is some other damage, and destroying the evidence would not help.
+  const uint64_t limit = std::max(options_.buffer_bytes, LogManagerOptions{}.buffer_bytes);
+  if (file_size - end > limit) {
+    return Status::Corruption("the log " + path_.string() + " is unreadable from offset " +
+                              std::to_string(end) + " and " + std::to_string(file_size - end) +
+                              " bytes follow, more than a crash can leave half-written; "
+                              "it has not been changed");
+  }
+  SLATE_RETURN_IF_ERROR(file_.Truncate(end));
+  SLATE_RETURN_IF_ERROR(file_.Sync(options_.sync_mode));
+  return end;
+}
+
 Result<lsn_t> LogManager::Append(LogRecord& record) {
   const size_t size = record.EncodedSize();
   if (size > options_.buffer_bytes) {
@@ -88,6 +136,7 @@ Result<lsn_t> LogManager::Append(LogRecord& record) {
   }
 
   std::unique_lock lock(append_latch_);
+  if (!last_flush_status_.ok()) return last_flush_status_;
 
   // No room: drain first. The record must land contiguously so that its LSN is
   // exactly its byte offset.
@@ -117,6 +166,7 @@ Status LogManager::FlushLocked(std::unique_lock<std::mutex>& lock) {
     flush_done_.wait(lock, [this] { return !flush_in_progress_; });
     return Status::Ok();
   }
+  if (!last_flush_status_.ok()) return last_flush_status_;   // see the declaration
   if (active_.empty()) return Status::Ok();
 
   staging_.swap(active_);
@@ -222,6 +272,9 @@ void LogManager::WriterLoop(std::stop_token stop) {
     }
     if (stop.stop_requested()) break;
     (void)FlushLocked(lock);
+    // Nothing will ever be written again, and what is buffered would otherwise
+    // keep this loop spinning.
+    if (!last_flush_status_.ok()) break;
     // lock releases here, giving appenders a turn before the next iteration
   }
 

@@ -81,7 +81,13 @@ class IndexIterator {
 
 class BPlusTree {
  public:
-  static Result<BPlusTree> Create(BufferPoolManager* pool, KeySchema key_schema);
+  //
+  // Pass `log` whenever the tree must survive a crash, rather than attaching it
+  // afterwards with set_log: only then is the empty root page itself logged.
+  // Without that record, redo replays the first inserts onto a page that was
+  // never laid out as a leaf, fails, and the database cannot be opened.
+  static Result<BPlusTree> Create(BufferPoolManager* pool, KeySchema key_schema,
+                                  LogManager* log = nullptr);
   static BPlusTree Open(BufferPoolManager* pool, page_id_t root_page_id, KeySchema key_schema);
 
   // Written out because std::atomic is not movable. Relaxed throughout: a tree

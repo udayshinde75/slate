@@ -1,10 +1,13 @@
 #include "recovery/log_manager.h"
 
 #include <gtest/gtest.h>
+#include <signal.h>
+#include <sys/resource.h>
 
 #include "buffer/buffer_pool_manager.h"
 #include "storage/page/slotted_page.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -275,6 +278,111 @@ TEST_F(LogManagerTest, StopsCleanlyAtATornTail) {
   auto records = log_->ReadFrom(kWalHeaderSize);
   ASSERT_TRUE(records.ok()) << records.status().ToString();
   EXPECT_EQ(records.value().size(), 9u) << "should recover every intact record and stop";
+}
+
+// What is appended AFTER a torn tail has to be readable too. Reading stops at the
+// damage, so appending past it writes records nothing will ever see again.
+//
+// Every way of tearing the last record, plus the shape a power cut can leave: a
+// file that grew without its contents arriving.
+TEST_F(LogManagerTest, RecordsAppendedAfterATornTailAreReadable) {
+  OpenLog();
+  lsn_t last = 0;
+  for (int i = 0; i < 5; ++i) {
+    LogRecord record = LogRecord::Insert(1, kInvalidLsn, RID{static_cast<page_id_t>(i), 0},
+                                        Bytes("row data here"));
+    last = log_->Append(record).value();
+  }
+  ASSERT_TRUE(log_->FlushAll().ok());
+  const uint64_t end = log_->next_lsn();
+  ASSERT_TRUE(log_->Close().ok());
+  log_.reset();
+  const fs::path intact = dir_ / "intact";
+  fs::copy_file(wal_, intact);
+
+  for (uint64_t size = last + 1; size <= end + 1; ++size) {
+    fs::copy_file(intact, wal_, fs::copy_options::overwrite_existing);
+    fs::resize_file(wal_, size == end + 1 ? end + 5000 : size);   // grows with zeros
+    const size_t survivors = size >= end ? 5 : 4;
+
+    OpenLog();
+    EXPECT_EQ(log_->next_lsn(), size >= end ? end : last) << "size " << size;
+    LogRecord record = LogRecord::Begin(77);
+    const lsn_t lsn = log_->Append(record).value();
+    ASSERT_TRUE(log_->FlushAll().ok());
+    auto records = log_->ReadFrom(kWalHeaderSize);
+    ASSERT_TRUE(records.ok());
+    ASSERT_EQ(records.value().size(), survivors + 1) << "size " << size;
+    EXPECT_EQ(records.value().back().txn_id, 77u);
+    EXPECT_EQ(records.value().back().lsn, lsn);
+    ASSERT_TRUE(log_->Close().ok());
+    log_.reset();
+  }
+}
+
+// A crash can only tear the one buffer being written. More unreadable log than
+// that is damage of another kind, and cutting it off would destroy the evidence
+// along with whatever could still be salvaged.
+TEST_F(LogManagerTest, RefusesToCutMoreThanACrashCanTear) {
+  OpenLog();
+  for (int i = 0; i < 400; ++i) {
+    LogRecord record = LogRecord::Insert(1, kInvalidLsn, RID{static_cast<page_id_t>(i), 0},
+                                        Bytes(std::string(8000, 'x')));
+    ASSERT_TRUE(log_->Append(record).ok());
+  }
+  ASSERT_TRUE(log_->Close().ok());
+  log_.reset();
+  {
+    auto f = FileHandle::Open(wal_, OpenFlags::kRead | OpenFlags::kWrite);
+    ASSERT_TRUE(f.ok());
+    std::byte b{0xFF};
+    ASSERT_TRUE(f.value().WriteAt(20000, {&b, 1}).ok());   // near the start of 3 MB
+  }
+  const uint64_t size = fs::file_size(wal_);
+  auto reopened = LogManager::Open(wal_, LogManagerOptions{});
+  ASSERT_FALSE(reopened.ok());
+  EXPECT_EQ(reopened.status().code(), StatusCode::kCorruption);
+  EXPECT_EQ(fs::file_size(wal_), size) << "a refused log must be left exactly as it was";
+}
+
+// A failed write leaves a hole. A later flush that succeeds beyond the hole would
+// report a commit durable when recovery, which stops at the hole, cannot see it.
+TEST_F(LogManagerTest, NothingIsDurableAfterAFailedFlush) {
+  OpenLog();
+  LogRecord first = LogRecord::Begin(1);
+  ASSERT_TRUE(log_->Append(first).ok());
+  ASSERT_TRUE(log_->FlushAll().ok());
+
+  // A full disk, near enough: writes past this size fail.
+  ::signal(SIGXFSZ, SIG_IGN);
+  rlimit original{};
+  ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &original), 0);
+  rlimit limited = original;
+  limited.rlim_cur = 4096;
+  ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &limited), 0);
+  LogRecord big = LogRecord::Insert(2, kInvalidLsn, RID{1, 0}, Bytes(std::string(8000, 'x')));
+  const auto big_lsn = log_->Append(big);
+  const Status failed = log_->FlushAll();
+  ::setrlimit(RLIMIT_FSIZE, &original);   // room again
+  ASSERT_TRUE(big_lsn.ok());
+  ASSERT_FALSE(failed.ok()) << "the write was supposed to fail";
+
+  LogRecord later = LogRecord::Commit(3, kInvalidLsn);
+  const auto lsn = log_->Append(later);
+  EXPECT_FALSE(lsn.ok() && log_->Flush(lsn.value()).ok())
+      << "a commit past the hole was reported durable";
+  EXPECT_FALSE(log_->Close().ok());
+  log_.reset();
+
+  // Reopening cuts the hole off, and the log works again.
+  OpenLog();
+  LogRecord after = LogRecord::Begin(4);
+  ASSERT_TRUE(log_->Append(after).ok());
+  ASSERT_TRUE(log_->FlushAll().ok());
+  auto records = log_->ReadFrom(kWalHeaderSize);
+  ASSERT_TRUE(records.ok());
+  ASSERT_EQ(records.value().size(), 2u);
+  EXPECT_EQ(records.value().back().txn_id, 4u);
 }
 
 TEST_F(LogManagerTest, PrevLsnFormsAPerTransactionChain) {

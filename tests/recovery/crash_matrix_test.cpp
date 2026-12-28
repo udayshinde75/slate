@@ -260,6 +260,15 @@ TEST_F(CrashMatrixTest, RepeatedCrashesOnTheSameDatabaseStayCoherent) {
 // ===========================================================================
 class WriteFaultMatrixTest : public CrashMatrixTest {
  protected:
+  // A release build compiles the injector out, so no write can be made to fail.
+  // Skipping says so; running would report the missing faults as a failure.
+  void SetUp() override {
+#ifndef SLATE_FAULT_INJECTION
+    GTEST_SKIP() << "needs a build with SLATE_FAULT_INJECTION=ON";
+#endif
+    CrashMatrixTest::SetUp();
+  }
+
   // Runs the workload in a child that dies at physical write `n`.
   // Returns true if the child actually faulted (exit code 97 or 98).
   // Creates and cleanly closes the database, so every injected fault lands on

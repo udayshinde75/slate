@@ -106,13 +106,16 @@ Status BPlusTree::LogSmo(std::span<std::byte> page_bytes, page_id_t page_id) {
                      page_bytes, page_id);
 }
 
-Result<BPlusTree> BPlusTree::Create(BufferPoolManager* pool, KeySchema key_schema) {
+Result<BPlusTree> BPlusTree::Create(BufferPoolManager* pool, KeySchema key_schema,
+                                    LogManager* log) {
   SLATE_CHECK(pool != nullptr, "b+tree needs a buffer pool");
   SLATE_ASSIGN_OR_RETURN(auto guard, pool->NewPage(PageType::kBTreeLeaf));
   const page_id_t root = guard.page_id();
   LeafPage::Initialize(guard.mutable_data(), root);
-  guard.Drop();
-  return BPlusTree{pool, root, std::move(key_schema)};
+  BPlusTree tree{pool, root, std::move(key_schema)};
+  tree.set_log(log);
+  SLATE_RETURN_IF_ERROR(tree.LogSmo(guard.mutable_data(), root));
+  return tree;
 }
 
 BPlusTree BPlusTree::Open(BufferPoolManager* pool, page_id_t root, KeySchema key_schema) {
@@ -292,6 +295,17 @@ Status BPlusTree::SplitLeafAndInsert(page_id_t leaf_id, std::span<const std::byt
                                      entries.end());
   SLATE_CHECK(!left.empty() && !right.empty(), "leaf split produced an empty half");
 
+  // The images below carry the new key, which is enough for redo. But they are
+  // redo-only, so without this record undo would never learn that the key was
+  // inserted, and a rollback would leave it behind. Logged BEFORE the images: a
+  // crash in between undoes an insert that never happened, which is a no-op.
+  if (log_ != nullptr && txn_ != nullptr) {
+    LogRecord inserted = LogRecord::IndexInsert(txn_->txn_id, txn_->prev_lsn, index_oid_,
+                                                leaf_id, key, rid);
+    inserted.flags |= LogRecord::kUndoOnly;
+    SLATE_ASSIGN_OR_RETURN(txn_->prev_lsn, log_->Append(inserted));
+  }
+
   SLATE_ASSIGN_OR_RETURN(auto new_guard, pool_->NewPage(PageType::kBTreeLeaf));
   const page_id_t new_leaf_id = new_guard.page_id();
   LeafPage::Initialize(new_guard.mutable_data(), new_leaf_id);
@@ -468,6 +482,9 @@ Status BPlusTree::Remove(std::span<const std::byte> key) {
   return Rebalance(&path, leaf_id);
 }
 
+// Every page changed here is logged as a full image, exactly as a split does. An
+// unlogged merge is worse than a lost one: the pages reach disk in whatever order
+// eviction picks, and redo of later records then lands on the wrong layout.
 Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
   while (!path->empty()) {
     const PathEntry parent_entry = path->back();
@@ -534,15 +551,18 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
             LeafPage page{g.mutable_data()};
             SLATE_RETURN_IF_ERROR(page.LoadAll(merged));
             page.set_next_page(right_next);
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
           }
           if (right_next != kInvalidPageId) {
             SLATE_ASSIGN_OR_RETURN(auto g,
                                    pool_->FetchPageWrite(right_next, AccessType::kLookup));
             LeafPage{g.mutable_data()}.set_prev_page(left_id);
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), right_next));
           }
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
             SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.RemoveAt(separator_index));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
           }
           SLATE_RETURN_IF_ERROR(pool_->DeletePage(right_id));
         } else {
@@ -557,10 +577,12 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(left_id, AccessType::kLookup));
             SLATE_RETURN_IF_ERROR(LeafPage{g.mutable_data()}.LoadAll(new_left));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
           }
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(right_id, AccessType::kLookup));
             SLATE_RETURN_IF_ERROR(LeafPage{g.mutable_data()}.LoadAll(new_right));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), right_id));
           }
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
@@ -568,6 +590,7 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
             std::vector<InternalEntry> entries = parent.ExtractAll();
             entries[separator_index].key = new_right.front().key;
             SLATE_RETURN_IF_ERROR(parent.LoadAll(entries));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
           }
           return Status::Ok();  // borrowing never propagates
         }
@@ -602,10 +625,12 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(left_id, AccessType::kLookup));
             SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.LoadAll(all));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
           }
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
             SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.RemoveAt(separator_index));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
           }
           SLATE_RETURN_IF_ERROR(pool_->DeletePage(right_id));
         } else {
@@ -620,10 +645,12 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(left_id, AccessType::kLookup));
             SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.LoadAll(new_left));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
           }
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(right_id, AccessType::kLookup));
             SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.LoadAll(new_right));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), right_id));
           }
           {
             SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
@@ -631,6 +658,7 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
             std::vector<InternalEntry> entries = parent.ExtractAll();
             entries[separator_index].key = new_separator;
             SLATE_RETURN_IF_ERROR(parent.LoadAll(entries));
+            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
           }
           return Status::Ok();
         }
@@ -652,6 +680,9 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
         const page_id_t only_child = parent.ChildAt(0);
         g.Drop();
         root_page_id_ = only_child;
+        // Publish before freeing, for the reason a root split does -- and here
+        // the old root is about to be handed to someone else.
+        if (root_changed_) SLATE_RETURN_IF_ERROR(root_changed_(only_child));
         SLATE_RETURN_IF_ERROR(pool_->DeletePage(parent_id));
       }
       return Status::Ok();

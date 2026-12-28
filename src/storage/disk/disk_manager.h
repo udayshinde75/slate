@@ -100,6 +100,12 @@ class DiskManager {
   // Mutating the header does not persist it; call Checkpoint().
   [[nodiscard]] DatabaseHeader& mutable_header() noexcept { return header_; }
 
+  // Whether Close() -- and so the destructor -- may record a clean shutdown,
+  // which tells the next open to skip recovery. An owner with a log must turn
+  // this off until everything the log promises is in the data file. Otherwise a
+  // shutdown that failed halfway is remembered as a clean one.
+  void set_clean_on_close(bool clean) noexcept { clean_on_close_ = clean; }
+
   // False when the previous process did not call Close(). Phase 7 uses this to
   // decide whether to run recovery.
   [[nodiscard]] bool opened_cleanly() const noexcept { return opened_cleanly_; }
@@ -127,6 +133,7 @@ class DiskManager {
   uint32_t capacity_pages_ = 0;   // pages the file physically has room for
   bool opened_cleanly_ = false;
   bool closed_ = false;
+  bool clean_on_close_ = true;
 
   // Relaxed: these are diagnostics, never used to make a decision.
   mutable std::atomic<uint64_t> reads_{0}, writes_{0};

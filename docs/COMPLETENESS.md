@@ -1,6 +1,6 @@
 # What works, what does not
 
-**500 tests passing, ASan clean.** Written after an audit rather than from memory, because the two
+**573 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
 had drifted apart.
 
 ## Verified end to end, through the CLI
@@ -163,16 +163,93 @@ fail under the mutation, which makes it the only one carrying the claim.
 Worth generalising: when an optimisation is *required* to be invisible in its output, the output
 cannot verify it was applied.
 
+## Non-unique indexes, and surviving a crash (fixed 2026-12-28)
+
+**545 tests passing on macOS, ASan and UBSan clean.**
+
+`CREATE INDEX` without `UNIQUE` rejected duplicate values. The tree requires distinct keys and
+expects a non-unique index to append the RID; `AppendRid` existed and was tested, but no SQL path
+called it. Every index test happened to use a column of distinct values, so all of them passed.
+
+What changed:
+
+- Entries in a non-unique index carry the RID, on backfill, insert, update and delete alike.
+- Index scans compare bounds by prefix. This also fixed `a <= 5` on an index over `(a, b)`, which
+  dropped the rows where `a = 5`.
+- `CREATE INDEX` builds the tree first and registers it last. A failed build used to stay registered
+  and answer queries from a partial index.
+- A stale entry is skipped rather than ending the scan.
+
+**Any index plus a crash left a database that would not open.** Two causes: the empty root page was
+never logged, and recovery treated records written outside a transaction as an unfinished one and
+tried to undo them. The older crash tests closed the database cleanly after creating the index, which
+hid both. `IndexesCreatedThroughSqlSurviveACrash` does not.
+
+A database file holding a plain index from before this change must be recreated: its entries have no
+RID, so deletes will not find them.
+
+## Rollback, for a statement, a transaction or a crash (fixed 2026-12-28)
+
+**566 tests passing on macOS, ASan and UBSan clean**; TSan clean on the concurrency and rollback suites.
+
+Rolling back now restores a table and its indexes together, whether the cause is `ROLLBACK`, a
+statement failing partway, or recovery finding an unfinished transaction. Index changes are undone by
+key, through the tree, because a split or merge may have moved the entry since. Live rollback and
+recovery share the code that undoes each step.
+
+- **A failed statement inside a transaction undoes only itself.** It used to leave its first half
+  behind for `COMMIT` to keep.
+- **Transaction ids never repeat.** They restarted at 1 every session: the first one collided with
+  `kCatalogTxnId`, which recovery treats as committed, and any other could inherit an old `COMMIT`.
+- **`CREATE INDEX` is refused after other changes in the same transaction.** An index is not itself
+  rolled back, so it would keep describing rows that `ROLLBACK` took away.
+
+Undoing an insert is a delete, which exposed older bugs that rollback depends on:
+
+- **An index that shrank by a level was corrupt.** The new root was never saved, so a large `DELETE`
+  followed by an `INSERT` could make a query loop forever, no rollback needed.
+- **Leaf merges were not logged**, so a crash after a large `DELETE` damaged the index.
+- **Rows that outgrew their page were not logged as moved.** `ROLLBACK` kept the new value.
+- **The list of free pages could be stale after a crash** and offer a page in use. It is now dropped
+  on recovery, which wastes some space.
+- **A completed rollback of an INSERT, then a crash**, replayed the row as zero bytes and aborted.
+
+## Commits that recovery could not see (fixed 2026-12-28)
+
+**572 tests passing on macOS, ASan and UBSan clean.**
+
+Recovery reads the log until the first damaged record. Three things could leave a commit beyond it, or
+stop recovery from running at all:
+
+- **A crash that left half a record at the end of the log.** Later records were appended after it, so a
+  second crash lost everything committed in between. After an unclean shutdown, `LogManager::Open` now
+  cuts the damaged end off. Only one buffer is ever being written, so it refuses to cut more than that
+  (1 MB) and reports corruption instead, leaving the file unchanged.
+- **A failed log write**, as on a full disk. It left a hole, and later commits beyond it were reported
+  durable. The log now refuses all further writes until the database is reopened.
+- **A shutdown or an open that failed partway** was still recorded as a clean shutdown, so the next open
+  skipped recovery. The engine now records one only after everything has been saved.
+
+Commits already stranded behind old damage, by a build from before this change, are not recovered.
+
+## Known bugs, reproduced and not yet fixed
+
+- **A crash in the middle of a split or merge can damage that index.** Each page is logged as its own
+  record. With the log cut at 150 points inside such a sequence, 81 left an index disagreeing with its
+  table; at 151 points outside one, none did. The table itself was right every time. The sequence
+  needs to become a single record.
+- **DROP TABLE leaves the table's indexes in the catalog**, so their names cannot be reused.
+
+Not tested: several connections writing at once through SQL. The executor never takes row locks, so
+nothing separates their changes, and a rollback could undo a value another connection has replaced.
+
 ## Not implemented, and honest about it
 
 - **Cost-based build-side choice.** The right input is always the build side. Choosing by size needs
   statistics on both inputs.
 - **Correlated subqueries** -- rejected cleanly at bind time rather than misresolved.
-- **Hash join** -- nested-loop only. Correct for every condition, O(n*m) for equijoins.
-- **Index-only scans** -- an index always fetches the heap row, even when the index has every
-  column needed.
-- **NULLs in indexes** -- untested territory; the key codec handles them but no test covers an
-  indexed nullable column end to end.
+- **NULLs in a UNIQUE index** -- two NULLs count as duplicates, where standard SQL allows any number.
+  Ordinary indexes accept them.
 - **String functions**, DATE arithmetic, CAST, `ORDER BY` on an expression.
 
 ## Known-unverified, carried from earlier phases

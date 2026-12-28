@@ -18,6 +18,7 @@ Transaction* TransactionManager::Begin(IsolationLevel isolation) {
     LogRecord begin = LogRecord::Begin(id);
     if (auto lsn = log_->Append(begin); lsn.ok()) {
       raw->context().prev_lsn = lsn.value();
+      raw->set_begin_lsn(lsn.value());
     }
   }
   {
@@ -87,7 +88,7 @@ Status TransactionManager::Abort(Transaction* txn) {
   }
 
   if (log_ != nullptr && pool_ != nullptr) {
-    SLATE_RETURN_IF_ERROR(RollbackChain(txn));
+    SLATE_RETURN_IF_ERROR(RollbackChain(txn, kInvalidLsn));
     LogRecord abort = LogRecord::Abort(txn->id(), txn->context().prev_lsn);
     if (auto lsn = log_->Append(abort); lsn.ok()) txn->context().prev_lsn = lsn.value();
   }
@@ -112,15 +113,20 @@ Status TransactionManager::Abort(Transaction* txn) {
 // writing a CLR for it. Deliberately the same shape as RecoveryManager::Undo:
 // a live rollback and a crash-recovery rollback must not be able to diverge,
 // because a bug in only one of them would be almost impossible to notice.
-Status TransactionManager::RollbackChain(Transaction* txn) {
+Status TransactionManager::RollbackChain(Transaction* txn, lsn_t stop) {
+  // Nothing this walk needs is older than where it stops, so the rest of the
+  // log -- every transaction since the database was created -- goes unread.
+  const lsn_t oldest = stop != kInvalidLsn ? stop : txn->begin_lsn();
+  if (txn->context().prev_lsn == oldest) return Status::Ok();
   SLATE_RETURN_IF_ERROR(log_->FlushAll());
-  SLATE_ASSIGN_OR_RETURN(std::vector<LogRecord> all, log_->ReadFrom(kWalHeaderSize));
+  SLATE_ASSIGN_OR_RETURN(std::vector<LogRecord> all,
+                         log_->ReadFrom(oldest != kInvalidLsn ? oldest : kWalHeaderSize));
 
   std::map<lsn_t, const LogRecord*> by_lsn;
   for (const LogRecord& record : all) by_lsn.emplace(record.lsn, &record);
 
   lsn_t cursor = txn->context().prev_lsn;
-  while (cursor != kInvalidLsn) {
+  while (cursor != kInvalidLsn && cursor != stop) {
     auto found = by_lsn.find(cursor);
     if (found == by_lsn.end()) break;
     const LogRecord& record = *found->second;
@@ -135,33 +141,31 @@ Status TransactionManager::RollbackChain(Transaction* txn) {
       continue;
     }
 
+    // Reversed through the tree, not on a page; see the twin in
+    // RecoveryManager::Undo.
+    if (record.type == LogRecordType::kIndexInsert ||
+        record.type == LogRecordType::kIndexDelete) {
+      if (index_undo_ == nullptr) {
+        return Status::Internal("a transaction that changed an index cannot be rolled back: "
+                                "no index undo handler is set");
+      }
+      SLATE_RETURN_IF_ERROR(index_undo_(record));
+      LogRecord clr =
+          LogRecord::Clr(txn->id(), txn->context().prev_lsn, RID{}, record.prev_lsn, {});
+      SLATE_ASSIGN_OR_RETURN(txn->context().prev_lsn, log_->Append(clr));
+      rolled_back_.fetch_add(1, std::memory_order_relaxed);
+      cursor = record.prev_lsn;
+      continue;
+    }
+
     auto guard = pool_->FetchPageWrite(record.rid.page_id, AccessType::kLookup);
     if (!guard.ok()) {
       cursor = record.prev_lsn;
       continue;
     }
     auto bytes = guard.value().mutable_data();
-    SlottedPage page{bytes};
-
-    Status applied;
-    std::vector<std::byte> compensation;
-    switch (record.type) {
-      case LogRecordType::kInsert:
-        applied = page.RedoDeleteAt(record.rid.slot_id);
-        break;
-      case LogRecordType::kUpdate:
-      case LogRecordType::kDelete:
-        applied = page.RedoPlaceAt(record.rid.slot_id, record.before_image);
-        compensation = record.before_image;
-        break;
-      default:
-        applied = Status::Internal("undoable record with no rollback handler");
-        break;
-    }
-    SLATE_RETURN_IF_ERROR(applied);
-
-    LogRecord clr = LogRecord::Clr(txn->id(), txn->context().prev_lsn, record.rid,
-                                   record.prev_lsn, compensation);
+    SLATE_ASSIGN_OR_RETURN(LogRecord clr,
+                           UndoHeapRecord(record, txn->context().prev_lsn, bytes));
     SLATE_ASSIGN_OR_RETURN(const lsn_t clr_lsn, log_->Append(clr));
     txn->context().prev_lsn = clr_lsn;
 
@@ -174,6 +178,12 @@ Status TransactionManager::RollbackChain(Transaction* txn) {
     cursor = record.prev_lsn;
   }
   return Status::Ok();
+}
+
+Status TransactionManager::RollbackTo(Transaction* txn, lsn_t savepoint) {
+  SLATE_CHECK(txn != nullptr, "RollbackTo needs a transaction");
+  if (log_ == nullptr || pool_ == nullptr) return Status::Ok();
+  return RollbackChain(txn, savepoint);
 }
 
 Transaction* TransactionManager::Get(txn_id_t id) {

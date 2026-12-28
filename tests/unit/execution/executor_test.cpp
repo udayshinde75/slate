@@ -1039,6 +1039,23 @@ TEST_F(ExecutorTest, ScalarSubquery) {
             "NULL");
 }
 
+// A subquery used to print as nothing at all, leaving a filter with no condition.
+TEST_F(ExecutorTest, ExplainShowsSubqueries) {
+  for (const auto& [sql, expected] : std::vector<std::pair<std::string, std::string>>{
+           {"SELECT name FROM users WHERE id IN (SELECT id FROM users)", "(in-subquery #"},
+           {"SELECT name FROM users WHERE id NOT IN (SELECT id FROM users)", "(not-in-subquery #"},
+           {"SELECT name FROM users WHERE EXISTS (SELECT id FROM users)", "(exists ("},
+           {"SELECT name FROM users WHERE id = (SELECT MAX(id) FROM users)", "(subquery ("},
+       }) {
+    auto plan = Explain(sql);
+    ASSERT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
+    const size_t at = plan.value().find(expected);
+    ASSERT_NE(at, std::string::npos) << sql << "\n" << plan.value();
+    EXPECT_NE(plan.value().find("(get users)", at), std::string::npos)
+        << "the inner plan is missing: " << plan.value();
+  }
+}
+
 TEST_F(ExecutorTest, SubqueryCardinalityIsChecked) {
   // A subquery used as a value must return one column.
   auto two_columns = Run("SELECT name FROM users WHERE id IN (SELECT uid, amt FROM orders)");
@@ -1373,6 +1390,175 @@ TEST_F(ExecutorTest, SameSideEqualityIsNotAJoinKey) {
   EXPECT_TRUE(Run("SELECT users.id FROM users JOIN orders ON users.id = users.age").ok());
   EXPECT_EQ(Rows("SELECT users.name FROM users JOIN orders ON users.id = users.age"), "")
       << "no user has id equal to age";
+}
+
+// ===========================================================================
+// Non-unique indexes. `CREATE INDEX` without UNIQUE must accept duplicates.
+//
+// Every earlier index test used a column whose values happened to be distinct,
+// so a plain index that enforced uniqueness passed all of them.
+// ===========================================================================
+TEST_F(ExecutorTest, PlainIndexBackfillsDuplicateValues) {
+  // bob and dave are both 25; eve's age is NULL.
+  const auto created = Run("CREATE INDEX idx_age ON users (age)");
+  ASSERT_TRUE(created.ok()) << created.status().ToString();
+
+  auto plan = Explain("SELECT name FROM users WHERE age = 25");
+  ASSERT_TRUE(plan.ok());
+  EXPECT_NE(plan.value().find("index-scan"), std::string::npos) << plan.value();
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age = 25"), "bob;dave")
+      << "an equality on a non-unique index must return every match, not the first";
+}
+
+TEST_F(ExecutorTest, PlainIndexAcceptsDuplicatesInsertedLater) {
+  ASSERT_TRUE(Run("CREATE INDEX idx_name ON users (name)").ok());
+  ASSERT_TRUE(Run("INSERT INTO users VALUES (6, 'alice', 61), (7, 'alice', 62)").ok());
+  EXPECT_EQ(Rows("SELECT id FROM users WHERE name = 'alice'"), "1;6;7");
+}
+
+// The entry removed must be the one for THAT row, not whichever shares its key.
+TEST_F(ExecutorTest, ChangingOneDuplicateLeavesTheOthersIndexed) {
+  ASSERT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok());
+  ASSERT_TRUE(Run("INSERT INTO users VALUES (6, 'frank', 25)").ok());
+
+  ASSERT_TRUE(Run("DELETE FROM users WHERE name = 'dave'").ok());
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age = 25"), "bob;frank");
+
+  ASSERT_TRUE(Run("UPDATE users SET age = 26 WHERE name = 'bob'").ok());
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age = 25"), "frank");
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age = 26"), "bob");
+}
+
+// A bound must admit or reject a value's duplicates together.
+TEST_F(ExecutorTest, RangeBoundsTreatDuplicatesAsOneValue) {
+  ASSERT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok());
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age <= 25"), "bob;dave");
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age < 25"), "");
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age >= 25"), "bob;dave;alice;carol");
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age > 25"), "alice;carol");
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age BETWEEN 25 AND 30"), "bob;dave;alice");
+}
+
+// The same rule one level up: a bound on the leading column of a composite
+// index covers every entry sharing that value.
+TEST_F(ExecutorTest, InclusiveUpperBoundOnACompositePrefix) {
+  ASSERT_TRUE(Run("CREATE INDEX idx_both ON users (id, age)").ok());
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE id <= 2"), "alice;bob");
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE id BETWEEN 2 AND 3"), "bob;carol");
+}
+
+TEST_F(ExecutorTest, OrderedWalksEmitEveryDuplicateAndNull) {
+  ASSERT_TRUE(Run("INSERT INTO users (id, name) VALUES (6, 'frank')").ok());   // a second NULL age
+  ASSERT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok());
+  auto plan = Explain("SELECT name, age FROM users ORDER BY age LIMIT 10");
+  ASSERT_TRUE(plan.ok());
+  ASSERT_NE(plan.value().find("index-scan"), std::string::npos) << plan.value();
+
+  EXPECT_EQ(Rows("SELECT name, age FROM users ORDER BY age LIMIT 10"),
+            "eve|NULL;frank|NULL;bob|25;dave|25;alice|30;carol|35");
+  EXPECT_EQ(Rows("SELECT name, age FROM users ORDER BY age DESC LIMIT 10"),
+            "carol|35;alice|30;dave|25;bob|25;frank|NULL;eve|NULL");
+}
+
+// Index-only rows are decoded from the key, which now carries a RID suffix the
+// decoder must not mistake for data.
+TEST_F(ExecutorTest, IndexOnlyScanOverDuplicates) {
+  ASSERT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok());
+  auto plan = Explain("SELECT age FROM users WHERE age = 25");
+  ASSERT_TRUE(plan.ok());
+  ASSERT_NE(plan.value().find("index-only"), std::string::npos) << plan.value();
+  EXPECT_EQ(Rows("SELECT age FROM users WHERE age = 25"), "25;25");
+  EXPECT_EQ(Rows("SELECT COUNT(*) FROM users WHERE age = 25"), "2");
+}
+
+TEST_F(ExecutorTest, UniqueIndexStillRejectsDuplicates) {
+  ASSERT_TRUE(Run("CREATE UNIQUE INDEX idx_uid ON users (id)").ok());
+  const auto duplicate = Run("INSERT INTO users VALUES (1, 'impostor', 1)");
+  ASSERT_FALSE(duplicate.ok());
+  EXPECT_EQ(duplicate.status().code(), StatusCode::kConstraintViolation);
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE id = 2"), "bob");
+}
+
+// A failed CREATE INDEX used to stay registered half-built, and the planner
+// then used it: ORDER BY ... LIMIT returned only the rows backfilled before the
+// failure.
+TEST_F(ExecutorTest, FailedCreateUniqueIndexLeavesNothingBehind) {
+  const auto failed = Run("CREATE UNIQUE INDEX idx_age ON users (age)");
+  ASSERT_FALSE(failed.ok());
+  EXPECT_EQ(failed.status().code(), StatusCode::kConstraintViolation);
+  EXPECT_EQ(catalog_->GetIndex("idx_age"), nullptr);
+
+  EXPECT_EQ(Rows("SELECT name FROM users ORDER BY age LIMIT 10"), "eve;bob;dave;alice;carol");
+  EXPECT_TRUE(Run("INSERT INTO users VALUES (6, 'frank', 25)").ok())
+      << "a rejected index must not go on enforcing its constraint";
+  EXPECT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok()) << "the name is still free";
+}
+
+TEST_F(ExecutorTest, CreateIndexRejectsATakenName) {
+  ASSERT_TRUE(Run("CREATE INDEX idx ON users (id)").ok());
+  const auto second = Run("CREATE INDEX idx ON users (age)");
+  ASSERT_FALSE(second.ok());
+  EXPECT_EQ(second.status().code(), StatusCode::kAlreadyExists);
+}
+
+// An entry whose row is gone is one missing row, not the end of the scan.
+TEST_F(ExecutorTest, AStaleEntryDoesNotTruncateTheScan) {
+  ASSERT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok());
+  TableInfo* users = catalog_->GetTable("users");
+  ASSERT_NE(users, nullptr);
+  auto bob = users->heap->Begin();   // alice is first, bob second
+  ++bob;
+  // Straight to the heap, so the index never hears about it.
+  ASSERT_TRUE(users->heap->DeleteTuple(bob.rid(), nullptr).ok());
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age = 25"), "dave");
+}
+
+// If something restores a row without telling the index, the entry the UPDATE
+// wrote is still there when it runs again. That is the row's own entry, not a
+// duplicate.
+TEST_F(ExecutorTest, RepeatingAnUndoneUpdateIsNotADuplicate) {
+  ASSERT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok());
+  TableInfo* users = catalog_->GetTable("users");
+  const RID alice = users->heap->Begin().rid();
+  auto original = users->heap->GetTuple(alice);
+  ASSERT_TRUE(original.ok());
+
+  ASSERT_TRUE(Run("UPDATE users SET age = 40 WHERE name = 'alice'").ok());
+  // Straight to the heap, so the index never hears about it.
+  ASSERT_TRUE(users->heap->UpdateTuple(alice, original.value(), nullptr).ok());
+
+  const auto again = Run("UPDATE users SET age = 40 WHERE name = 'alice'");
+  ASSERT_TRUE(again.ok()) << again.status().ToString();
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE age = 40"), "alice");
+}
+
+// Duplicates spanning many leaves, changed at random, against a full scan.
+// `v + 0` defeats the index, so each question is asked both ways.
+TEST_F(ExecutorTest, HeavilyDuplicatedIndexAgreesWithAScan) {
+  ASSERT_TRUE(Run("CREATE TABLE dup (id INTEGER, v INTEGER)").ok());
+  std::string first_half = "INSERT INTO dup VALUES ";
+  std::string second_half = first_half;
+  for (int i = 0; i < 3000; ++i) {
+    std::string& sql = i < 1500 ? first_half : second_half;
+    if (i % 1500 != 0) sql += ", ";
+    sql += "(" + std::to_string(i) + ", " + std::to_string((i * 7919) % 4) + ")";
+  }
+  ASSERT_TRUE(Run(first_half).ok());
+  ASSERT_TRUE(Run("CREATE INDEX idx_v ON dup (v)").ok());   // half backfilled, half maintained
+  ASSERT_TRUE(Run(second_half).ok());
+  ASSERT_TRUE(Run("DELETE FROM dup WHERE id % 5 = 0").ok());
+  ASSERT_TRUE(Run("UPDATE dup SET v = 2 WHERE id % 7 = 0").ok());
+
+  for (const std::string op : {"=", "<", "<=", ">", ">="}) {
+    for (int v = -1; v <= 4; ++v) {
+      const std::string rest = op + " " + std::to_string(v) + " ORDER BY id";
+      EXPECT_EQ(Rows("SELECT id FROM dup WHERE v " + rest),
+                Rows("SELECT id FROM dup WHERE v + 0 " + rest))
+          << "index and scan disagree for v " << op << " " << v;
+    }
+  }
+  EXPECT_EQ(RowCount("SELECT id, v FROM dup ORDER BY v LIMIT 5000"), 2400u);
+  EXPECT_EQ(RowCount("SELECT id, v FROM dup ORDER BY v DESC LIMIT 5000"), 2400u);
 }
 
 }  // namespace
