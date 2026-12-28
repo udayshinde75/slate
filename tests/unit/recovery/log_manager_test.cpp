@@ -7,6 +7,7 @@
 #include "buffer/buffer_pool_manager.h"
 #include "storage/page/slotted_page.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>

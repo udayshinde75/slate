@@ -4,6 +4,7 @@
 // demonstration of it -- not to be a featureful client.
 #include "api/database.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <iostream>
 #include <string>

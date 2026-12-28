@@ -1,6 +1,6 @@
 # What works, what does not
 
-**572 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
+**573 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
 had drifted apart.
 
 ## Verified end to end, through the CLI

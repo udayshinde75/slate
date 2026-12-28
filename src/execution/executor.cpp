@@ -82,20 +82,6 @@ class SeqScanExecutor final : public Executor {
   std::vector<std::string> names_;
 };
 
-// Encoded keys compare by memcmp, which is the entire point of the key codec:
-// sign(memcmp(EncodeKey(a), EncodeKey(b))) == sign(SqlCompare(a, b)). So a
-// range scan needs no type knowledge at all -- it compares bytes.
-int CompareEncodedKeys(std::span<const std::byte> a, std::span<const std::byte> b) {
-  const size_t common = std::min(a.size(), b.size());
-  if (common > 0) {
-    const int cmp = std::memcmp(a.data(), b.data(), common);
-    if (cmp != 0) return cmp;
-  }
-  // A prefix sorts before the longer key it prefixes.
-  if (a.size() == b.size()) return 0;
-  return a.size() < b.size() ? -1 : 1;
-}
-
 // The key a row is stored under in an index.
 //
 // The tree insists on distinct keys, so a non-unique index appends the RID: rows

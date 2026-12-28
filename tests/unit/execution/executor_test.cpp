@@ -1039,6 +1039,23 @@ TEST_F(ExecutorTest, ScalarSubquery) {
             "NULL");
 }
 
+// A subquery used to print as nothing at all, leaving a filter with no condition.
+TEST_F(ExecutorTest, ExplainShowsSubqueries) {
+  for (const auto& [sql, expected] : std::vector<std::pair<std::string, std::string>>{
+           {"SELECT name FROM users WHERE id IN (SELECT id FROM users)", "(in-subquery #"},
+           {"SELECT name FROM users WHERE id NOT IN (SELECT id FROM users)", "(not-in-subquery #"},
+           {"SELECT name FROM users WHERE EXISTS (SELECT id FROM users)", "(exists ("},
+           {"SELECT name FROM users WHERE id = (SELECT MAX(id) FROM users)", "(subquery ("},
+       }) {
+    auto plan = Explain(sql);
+    ASSERT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
+    const size_t at = plan.value().find(expected);
+    ASSERT_NE(at, std::string::npos) << sql << "\n" << plan.value();
+    EXPECT_NE(plan.value().find("(get users)", at), std::string::npos)
+        << "the inner plan is missing: " << plan.value();
+  }
+}
+
 TEST_F(ExecutorTest, SubqueryCardinalityIsChecked) {
   // A subquery used as a value must return one column.
   auto two_columns = Run("SELECT name FROM users WHERE id IN (SELECT uid, amt FROM orders)");

@@ -95,6 +95,22 @@ void PrintBound(const BoundExpr* expr, std::string* out) {
       *out += ')';
       break;
     }
+    case BoundExprType::kSubquery: {
+      const auto* subquery = static_cast<const BoundSubquery*>(expr);
+      *out += subquery->negated ? "(not-" : "(";
+      switch (subquery->subquery_kind) {
+        case SubqueryKind::kScalar: *out += "subquery "; break;
+        case SubqueryKind::kExists: *out += "exists "; break;
+        case SubqueryKind::kIn:     *out += "in-subquery "; break;
+      }
+      if (subquery->value != nullptr) {
+        PrintBound(subquery->value, out);
+        *out += ' ';
+      }
+      *out += ToSExpression(subquery->plan);
+      *out += ')';
+      break;
+    }
     case BoundExprType::kCase: {
       const auto* case_expr = static_cast<const BoundCase*>(expr);
       *out += "(case";

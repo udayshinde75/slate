@@ -6,6 +6,7 @@
 #include "buffer/replacer/lru_k_replacer.h"
 #include "buffer/replacer/lru_replacer.h"
 
+#include <cstdio>
 #include <memory>
 #include <random>
 #include <set>
