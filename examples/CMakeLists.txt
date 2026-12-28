@@ -1,0 +1,2 @@
+add_executable(catalog_demo 04_catalog_persistence.cpp)
+target_link_libraries(catalog_demo PRIVATE slate_table slate_warnings)

@@ -1,0 +1,11 @@
+add_executable(replacer_bench micro/replacer_bench.cpp)
+target_link_libraries(replacer_bench PRIVATE slate_buffer slate_warnings)
+
+add_executable(table_heap_bench micro/table_heap_bench.cpp)
+target_link_libraries(table_heap_bench PRIVATE slate_table slate_warnings)
+
+add_executable(btree_bench micro/btree_bench.cpp)
+target_link_libraries(btree_bench PRIVATE slate_index slate_warnings)
+
+add_executable(btree_concurrency_bench micro/btree_concurrency_bench.cpp)
+target_link_libraries(btree_concurrency_bench PRIVATE slate_engine slate_index slate_warnings)

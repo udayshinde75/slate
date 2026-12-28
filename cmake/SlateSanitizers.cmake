@@ -1,0 +1,23 @@
+add_library(slate_sanitizers INTERFACE)
+
+set(_slate_san "")
+if(SLATE_ENABLE_ASAN)
+  list(APPEND _slate_san address)
+endif()
+if(SLATE_ENABLE_UBSAN)
+  list(APPEND _slate_san undefined)
+endif()
+if(SLATE_ENABLE_TSAN)
+  if(SLATE_ENABLE_ASAN)
+    message(FATAL_ERROR "TSan and ASan are mutually exclusive")
+  endif()
+  list(APPEND _slate_san thread)
+endif()
+
+if(_slate_san)
+  list(JOIN _slate_san "," _slate_san_str)
+  message(STATUS "  sanitizers   : ${_slate_san_str}")
+  target_compile_options(slate_sanitizers INTERFACE
+    -fsanitize=${_slate_san_str} -fno-omit-frame-pointer -g)
+  target_link_options(slate_sanitizers INTERFACE -fsanitize=${_slate_san_str})
+endif()

@@ -1,0 +1,161 @@
+// Write-ahead log record format.
+//
+// LSN == BYTE OFFSET IN THE WAL FILE. That one decision makes everything else
+// cheap: seeking to an LSN is a pread, comparing LSNs is comparing positions,
+// and "has this page's change reached stable storage" is a single integer
+// comparison. Every serious implementation does this.
+//
+// Header, 32 bytes, then payload, then a CRC32C over everything before it:
+//
+//    0  4  size      total record length including header and trailer
+//    4  8  lsn       this record's own LSN, i.e. its byte offset
+//   12  8  prev_lsn  previous record OF THE SAME TRANSACTION
+//   20  8  txn_id
+//   28  2  type
+//   30  2  flags
+//   ..     payload
+//   -4  4  crc32c over bytes [0, size-4)
+//
+// `prev_lsn` is what makes rollback O(records this transaction wrote) rather
+// than O(log size): abort walks the chain backwards instead of scanning.
+#pragma once
+
+#include <slate/config.h>
+#include <slate/status.h>
+
+#include "../storage/page/page_layout.h"
+#include "../storage/tuple/tuple.h"
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace slate {
+
+enum class LogRecordType : uint16_t {
+  kInvalid = 0,
+
+  // Transaction boundaries.
+  kBegin = 1,
+  kCommit = 2,
+  kAbort = 3,
+  kTxnEnd = 4,   // logged after undo completes; lets recovery forget the txn
+
+  // Data changes. Physiological: logical within a page, physical across pages.
+  kInsert = 10,
+  kUpdate = 11,
+  kDelete = 12,
+  // A page was appended to a heap's chain. page_id names the PREDECESSOR whose
+  // next-pointer changed; after_image holds the new page id. Logging the link
+  // rather than the allocation is what matters: DiskManager::AllocatePage
+  // already writes an initialised page durably, but the pointer that makes it
+  // reachable is an in-memory mutation and is lost without this record.
+  kNewPage = 13,
+
+  // Index changes.
+  kIndexInsert = 20,
+  kIndexDelete = 21,
+
+  // Structure-modification operations (B-tree split/merge). Redo-only: undoing
+  // a half-finished split is far harder than finishing it, so recovery always
+  // replays these to completion and transaction undo skips over them.
+  kBTreeSmo = 22,
+
+  // ARIES machinery, arriving in phase 7. Declared now so the on-disk format
+  // never has to change to accommodate them.
+  kClr = 30,
+  kCheckpointBegin = 31,
+  kCheckpointEnd = 32,
+};
+
+const char* LogRecordTypeName(LogRecordType type) noexcept;
+bool IsValidLogRecordType(uint16_t raw) noexcept;
+bool IsRedoable(LogRecordType type) noexcept;
+bool IsUndoable(LogRecordType type) noexcept;
+
+struct LogRecord {
+  static constexpr size_t kHeaderSize = 32;
+  static constexpr size_t kTrailerSize = 4;   // CRC32C
+  static constexpr size_t kOverhead = kHeaderSize + kTrailerSize;
+  // Bound on a single record, so a corrupt size field cannot make the decoder
+  // try to allocate gigabytes.
+  static constexpr uint32_t kMaxRecordSize = 4u * 1024 * 1024;
+
+  lsn_t lsn = kInvalidLsn;
+  lsn_t prev_lsn = kInvalidLsn;
+  txn_id_t txn_id = kInvalidTxnId;
+  LogRecordType type = LogRecordType::kInvalid;
+  uint16_t flags = 0;
+
+  // Payload. Which fields are meaningful depends on `type`.
+  // For a CLR: where undo resumes if it is interrupted after this record.
+  // Always the prev_lsn of the record being compensated, so a restarted undo
+  // skips straight past work already done rather than repeating it.
+  lsn_t undo_next_lsn = kInvalidLsn;
+
+  RID rid{};                            // data records
+  page_id_t page_id = kInvalidPageId;   // kNewPage, kBTreeSmo
+  index_oid_t index_oid = kInvalidTableOid;
+  std::vector<std::byte> before_image;  // undo: what to put back
+  std::vector<std::byte> after_image;   // redo: what to apply
+
+  // Factories, so call sites read as intent rather than field assignment.
+  static LogRecord Begin(txn_id_t txn);
+  static LogRecord Commit(txn_id_t txn, lsn_t prev);
+  static LogRecord Abort(txn_id_t txn, lsn_t prev);
+  static LogRecord TxnEnd(txn_id_t txn, lsn_t prev);
+  static LogRecord Insert(txn_id_t txn, lsn_t prev, RID rid,
+                          std::span<const std::byte> after);
+  static LogRecord Update(txn_id_t txn, lsn_t prev, RID rid,
+                          std::span<const std::byte> before,
+                          std::span<const std::byte> after);
+  static LogRecord Delete(txn_id_t txn, lsn_t prev, RID rid,
+                          std::span<const std::byte> before);
+  static LogRecord LinkPage(txn_id_t txn, lsn_t prev, page_id_t predecessor,
+                            page_id_t successor);
+
+  // An index entry was added or removed. `page_id` names the leaf, and the
+  // key travels in after_image so redo can re-apply it without the tree.
+  static LogRecord IndexInsert(txn_id_t txn, lsn_t prev, index_oid_t index, page_id_t leaf,
+                               std::span<const std::byte> key, RID rid);
+  static LogRecord IndexDelete(txn_id_t txn, lsn_t prev, index_oid_t index, page_id_t leaf,
+                               std::span<const std::byte> key, RID rid);
+
+  // A structure-modification operation: a split or a merge.
+  //
+  // REDO-ONLY, and that is the whole point. Undoing a half-finished split is far
+  // harder than finishing it -- the tree is structurally invalid in between, so
+  // there is no consistent state to roll back to. Recovery therefore always
+  // replays an SMO to completion, and transaction undo skips over it via the
+  // CLR chain. The full after-image of the affected page travels in
+  // after_image, so replay needs no knowledge of tree shape.
+  static LogRecord BTreeSmo(txn_id_t txn, lsn_t prev, page_id_t page,
+                            std::span<const std::byte> page_image);
+
+  // Compensation log record: the durable evidence that one undo step happened.
+  //
+  // A CLR is redo-only and is NEVER undone -- that is its entire purpose. If a
+  // crash interrupts rollback, redo replays the CLRs (so the undone work stays
+  // undone) and undo resumes at undo_next_lsn, skipping what was already
+  // compensated. Without them, repeated crashes during recovery would undo the
+  // same action many times, which for non-idempotent operations is corruption.
+  static LogRecord Clr(txn_id_t txn, lsn_t prev, RID rid, lsn_t undo_next,
+                       std::span<const std::byte> after);
+
+  [[nodiscard]] size_t EncodedSize() const;
+
+  // Writes exactly EncodedSize() bytes, stamping `lsn` and the CRC.
+  Status EncodeInto(std::span<std::byte> out) const;
+
+  // Parses one record from the front of `bytes`. Verifies the CRC, so a torn
+  // tail at the end of the log is detected rather than replayed.
+  static Result<LogRecord> Decode(std::span<const std::byte> bytes);
+
+  // Size field only, without validating the rest. Lets a scanner advance
+  // through the log without decoding payloads it does not need.
+  static Result<uint32_t> PeekSize(std::span<const std::byte> bytes);
+
+  [[nodiscard]] std::string ToString() const;
+};
+
+}  // namespace slate
