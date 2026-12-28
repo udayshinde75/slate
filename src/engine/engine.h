@@ -59,6 +59,20 @@ class Engine {
   [[nodiscard]] Catalog* catalog() const noexcept { return catalog_.get(); }
   [[nodiscard]] const RecoveryReport& recovery() const noexcept { return recovery_; }
 
+  // Where transaction ids resume. Whoever hands ids out must start here and
+  // report back before Close(), which persists it: the log outlives a session,
+  // so an id used twice would inherit the first user's COMMIT.
+  [[nodiscard]] txn_id_t next_txn_id() const noexcept { return next_txn_id_; }
+  void set_next_txn_id(txn_id_t id) noexcept { next_txn_id_ = id; }
+
+  // Reverses one kIndexInsert / kIndexDelete record, for a live rollback and for
+  // recovery alike. Here because it needs the catalog to find the tree, and this
+  // is the lowest layer that has both.
+  //
+  // Idempotent: removing an absent key and restoring a present one both succeed.
+  // A crash can repeat a step whose CLR was lost, so they have to.
+  Status UndoIndexRecord(const LogRecord& record);
+
   // Flush, checkpoint, and mark the database cleanly shut down so the next
   // Open() can skip recovery. Idempotent.
   Status Close();
@@ -73,6 +87,7 @@ class Engine {
   std::unique_ptr<BufferPoolManager> pool_;
   std::unique_ptr<Catalog> catalog_;
   RecoveryReport recovery_;
+  txn_id_t next_txn_id_ = kFirstUserTxnId;
   bool closed_ = false;
 };
 

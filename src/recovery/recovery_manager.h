@@ -50,6 +50,8 @@ namespace slate {
 // almost nothing of the catalog to find. It became so once CreateTable and the
 // column rows were logged too.)
 inline constexpr txn_id_t kCatalogTxnId = 1;
+// Ids below this belong to the engine and are never handed to a user.
+inline constexpr txn_id_t kFirstUserTxnId = kCatalogTxnId + 1;
 
 enum class TxnOutcome {
   kActive,     // no COMMIT or ABORT seen: a LOSER, must be rolled back
@@ -82,6 +84,10 @@ struct AnalysisResult {
   // Transactions with no COMMIT record. Their effects must be undone.
   std::vector<txn_id_t> losers;
 
+  // The highest id in the log. New transactions must start above it: the log
+  // keeps its history, so a reused id would inherit an old transaction's COMMIT.
+  txn_id_t max_txn_id = kInvalidTxnId;
+
   uint64_t records_scanned = 0;
   lsn_t end_of_log = kInvalidLsn;
 
@@ -108,6 +114,14 @@ struct UndoStats {
   [[nodiscard]] std::string ToString() const;
 };
 
+// Reverses one heap record (insert, update, delete) on its page, and returns the
+// CLR that says so. The caller appends the CLR and stamps the page with its LSN.
+//
+// One function for both users, RecoveryManager::Undo and a live rollback, so the
+// two cannot drift apart.
+Result<LogRecord> UndoHeapRecord(const LogRecord& record, lsn_t prev_lsn,
+                                 std::span<std::byte> page_bytes);
+
 class RecoveryManager {
  public:
   RecoveryManager(LogManager* log, BufferPoolManager* pool, DiskManager* disk)
@@ -121,6 +135,15 @@ class RecoveryManager {
   // BPlusTree::RedoIndexRecord for the implementation.
   using IndexRedoFn = std::function<Status(const LogRecord&, std::span<std::byte>)>;
   void set_index_redo(IndexRedoFn fn) { index_redo_ = std::move(fn); }
+
+  // How to reverse an index record. Injected for the same reason.
+  //
+  // Unlike redo this is LOGICAL: it goes through the tree, not to a page. By the
+  // time a change is undone, splits and merges -- which are never undone -- may
+  // have moved its key to another leaf. Finding the tree takes the catalog, so
+  // the catalog has to be loaded between Redo and Undo.
+  using IndexUndoFn = std::function<Status(const LogRecord&)>;
+  void set_index_undo(IndexUndoFn fn) { index_undo_ = std::move(fn); }
 
   // Scans forward from the last checkpoint to the end of the log, rebuilding
   // the transaction and dirty-page tables as they stood at the crash.
@@ -153,6 +176,7 @@ class RecoveryManager {
   BufferPoolManager* pool_;
   DiskManager* disk_;
   IndexRedoFn index_redo_;
+  IndexUndoFn index_undo_;
 };
 
 }  // namespace slate

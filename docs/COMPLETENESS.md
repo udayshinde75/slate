@@ -1,6 +1,6 @@
 # What works, what does not
 
-**545 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
+**566 tests passing, ASan clean** (as of 2026-12-28). Written after an audit rather than from memory, because the two
 had drifted apart.
 
 ## Verified end to end, through the CLI
@@ -188,15 +188,45 @@ hid both. `IndexesCreatedThroughSqlSurviveACrash` does not.
 A database file holding a plain index from before this change must be recreated: its entries have no
 RID, so deletes will not find them.
 
+## Rollback, for a statement, a transaction or a crash (fixed 2026-12-28)
+
+**566 tests passing on macOS, ASan and UBSan clean**; TSan clean on the concurrency and rollback suites.
+
+Rolling back now restores a table and its indexes together, whether the cause is `ROLLBACK`, a
+statement failing partway, or recovery finding an unfinished transaction. Index changes are undone by
+key, through the tree, because a split or merge may have moved the entry since. Live rollback and
+recovery share the code that undoes each step.
+
+- **A failed statement inside a transaction undoes only itself.** It used to leave its first half
+  behind for `COMMIT` to keep.
+- **Transaction ids never repeat.** They restarted at 1 every session: the first one collided with
+  `kCatalogTxnId`, which recovery treats as committed, and any other could inherit an old `COMMIT`.
+- **`CREATE INDEX` is refused after other changes in the same transaction.** An index is not itself
+  rolled back, so it would keep describing rows that `ROLLBACK` took away.
+
+Undoing an insert is a delete, which exposed older bugs that rollback depends on:
+
+- **An index that shrank by a level was corrupt.** The new root was never saved, so a large `DELETE`
+  followed by an `INSERT` could make a query loop forever, no rollback needed.
+- **Leaf merges were not logged**, so a crash after a large `DELETE` damaged the index.
+- **Rows that outgrew their page were not logged as moved.** `ROLLBACK` kept the new value.
+- **The list of free pages could be stale after a crash** and offer a page in use. It is now dropped
+  on recovery, which wastes some space.
+- **A completed rollback of an INSERT, then a crash**, replayed the row as zero bytes and aborted.
+
 ## Known bugs, reproduced and not yet fixed
 
-- **ROLLBACK does not undo index changes.** After `BEGIN; DELETE ...; ROLLBACK`, the row is back in
-  the table and missing from its indexes, so queries using them silently omit it. The same happens
-  when a statement fails partway, such as an UPDATE that violates a UNIQUE index, and when recovery
-  rolls back an unfinished transaction.
-- **The first transaction of each session survives a crash uncommitted.** `TransactionManager` starts
-  ids at 1, which is `kCatalogTxnId`, and recovery treats that id as always committed.
+- **Commits can be lost after two crashes.** If the first crash leaves a half-written record at the end
+  of the log, later records are appended after it. Recovery stops reading at the damage, so a second
+  crash loses everything committed in between. `LogManager::Open` should cut the damaged end off.
+- **A crash in the middle of a split or merge can damage that index.** Each page is logged as its own
+  record. With the log cut at 150 points inside such a sequence, 81 left an index disagreeing with its
+  table; at 151 points outside one, none did. The table itself was right every time. The sequence
+  needs to become a single record.
 - **DROP TABLE leaves the table's indexes in the catalog**, so their names cannot be reused.
+
+Not tested: several connections writing at once through SQL. The executor never takes row locks, so
+nothing separates their changes, and a rollback could undo a value another connection has replaced.
 
 ## Not implemented, and honest about it
 

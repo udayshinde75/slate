@@ -86,6 +86,12 @@ class Transaction {
   // log chain.
   [[nodiscard]] TxnContext& context() noexcept { return context_; }
 
+  // The BEGIN record, which is where a full rollback stops reading the log.
+  [[nodiscard]] lsn_t begin_lsn() const noexcept { return begin_lsn_; }
+  void set_begin_lsn(lsn_t lsn) noexcept { begin_lsn_ = lsn; }
+  // True once anything has been logged past BEGIN.
+  [[nodiscard]] bool has_changes() const noexcept { return context_.prev_lsn != begin_lsn_; }
+
   // Locks held, for release at commit or abort.
   void RecordTableLock(table_oid_t table, LockMode mode) {
     std::lock_guard lock(latch_);
@@ -120,6 +126,7 @@ class Transaction {
   TxnState state_ = TxnState::kGrowing;
   AbortReason abort_reason_ = AbortReason::kNone;
   TxnContext context_{};
+  lsn_t begin_lsn_ = kInvalidLsn;
   std::unordered_map<table_oid_t, LockMode> table_locks_;
   std::unordered_map<RID, LockMode, RidHash> row_locks_;
 };

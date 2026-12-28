@@ -1297,7 +1297,10 @@ Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID
                            EncodeIndexEntry(key_schema, key_values, index->is_unique, rid));
 
     BPlusTree tree = BPlusTree::Open(context.pool, index->root_page_id, key_schema);
-    tree.set_log(context.pool_log);
+    tree.set_log(context.pool_log, index->oid);
+    // In the transaction's own chain, so rollback and recovery reverse the entry
+    // along with the row.
+    if (context.txn != nullptr) tree.set_txn(&context.txn->context());
     Catalog* catalog = context.catalog;
     const index_oid_t oid = index->oid;
     tree.set_root_changed_handler(
@@ -1306,16 +1309,17 @@ Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID
     if (inserting) {
       const Status inserted = tree.Insert(key, rid);
       // In a non-unique index the key names the row, so finding it already there
-      // is not a conflict with another row: it is this row's own entry, left by
-      // an UPDATE to the same value that was rolled back (rollback restores the
-      // heap, not the index). It says exactly what we were about to write.
+      // is not a conflict with another row: it is this row's own entry, left
+      // behind by something that changed the heap alone. It says exactly what we
+      // were about to write.
       if (!inserted.ok() &&
           (index->is_unique || inserted.code() != StatusCode::kConstraintViolation)) {
         return inserted;
       }
     } else {
       // A missing entry on delete is tolerated: the row may predate the index.
-      (void)tree.Remove(key);
+      const Status removed = tree.Remove(key);
+      if (!removed.ok() && removed.code() != StatusCode::kNotFound) return removed;
     }
   }
   return Status::Ok();
@@ -1520,6 +1524,14 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
                                         SortOrder::kAscending, NullOrder::kNullsFirst});
       }
       SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, KeySchema::Create(std::move(key_columns)));
+
+      // An index is not rolled back with the transaction that creates it. Built
+      // from rows this transaction has changed but not committed, it would keep
+      // describing them after a ROLLBACK put the old ones back.
+      if (context.txn != nullptr && context.txn->has_changes()) {
+        return Status::InvalidArgument(
+            "CREATE INDEX cannot follow other changes in the same transaction; COMMIT first");
+      }
 
       // Before the build rather than after it: CreateIndex checks too, but only
       // once the whole table has been read.

@@ -151,6 +151,18 @@ class TableHeap {
 
   // Appends `record`, stamps the resulting LSN into the page header and
   // re-seals. Must be called with the page's write latch still held.
+  struct SlotImage {
+    std::vector<std::byte> bytes;
+    bool is_forward = false;   // `bytes` is an encoded RID, not a row
+  };
+  static Result<SlotImage> CaptureSlot(ConstSlottedPage page, slot_id_t slot);
+  // Takes the page rather than fetching it, so the caller can test and write
+  // under one latch. kOutOfRange means the row does not fit; nothing changed.
+  Status OverwriteSlot(std::span<std::byte> page_bytes, RID rid,
+                       std::span<const std::byte> payload, TxnContext* txn);
+  Status ForwardSlot(RID rid, RID target, TxnContext* txn);
+  Status VacateSlot(RID rid, TxnContext* txn);
+
   Status LogAndStamp(LogRecord record, TxnContext* txn, std::span<std::byte> page_bytes,
                      page_id_t page_id);
 

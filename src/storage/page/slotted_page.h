@@ -143,6 +143,9 @@ class SlottedPage : public ConstSlottedPage {
   // is what lets recovery be interrupted and restarted.
   Status RedoPlaceAt(slot_id_t slot, std::span<const std::byte> payload);
 
+  // RECOVERY ONLY. The same for a forward pointer, given as an encoded RID.
+  Status RedoForwardAt(slot_id_t slot, std::span<const std::byte> encoded_rid);
+
   // RECOVERY ONLY. Tombstones a slot that may not exist yet, extending the
   // directory as needed. Redoing a delete must not fail merely because the
   // page was rebuilt from an earlier image.

@@ -19,6 +19,9 @@ Result<std::unique_ptr<Database>> Database::Open(const std::filesystem::path& pa
   database->locks_->StartDeadlockDetection(std::chrono::milliseconds(100));
   database->transactions_ = std::make_unique<TransactionManager>(
       database->locks_.get(), database->engine_->log(), database->engine_->pool());
+  database->transactions_->set_next_txn_id(database->engine_->next_txn_id());
+  database->transactions_->set_index_undo([engine = database->engine_.get()](
+      const LogRecord& record) { return engine->UndoIndexRecord(record); });
   return database;
 }
 
@@ -37,6 +40,7 @@ Status Database::Close() {
   if (closed_) return Status::Ok();
   closed_ = true;
   if (locks_) locks_->StopDeadlockDetection();
+  if (engine_ && transactions_) engine_->set_next_txn_id(transactions_->next_txn_id());
   return engine_ ? engine_->Close() : Status::Ok();
 }
 
@@ -90,11 +94,19 @@ Result<QueryResult> Connection::RunStatement(const BoundStatement& bound,
   context.txn = txn;
   context.parameters = parameters;
 
+  const lsn_t before_statement = txn->context().prev_lsn;
   auto result = slate::ExecuteStatement(bound, context);
   if (!result.ok()) {
-    // A failed statement must not leave half its work behind. Inside an
-    // explicit transaction the caller decides; on autocommit, roll back now.
-    if (autocommit) (void)transactions_->Abort(txn);
+    // A failed statement must not leave half its work behind. Inside an explicit
+    // transaction only the statement is undone: the caller still decides about
+    // the rest, and must not be able to COMMIT the half that did run.
+    const Status undone = autocommit ? transactions_->Abort(txn)
+                                     : transactions_->RollbackTo(txn, before_statement);
+    // Failing to undo is the worse news: the data may now be inconsistent.
+    if (!undone.ok()) {
+      return Status{undone.code(), "statement failed (" + result.status().ToString() +
+                                       ") and could not be undone: " + undone.ToString()};
+    }
     return std::move(result).status();
   }
   if (autocommit) SLATE_RETURN_IF_ERROR(transactions_->Commit(txn));

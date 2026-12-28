@@ -1496,9 +1496,9 @@ TEST_F(ExecutorTest, AStaleEntryDoesNotTruncateTheScan) {
   EXPECT_EQ(Rows("SELECT name FROM users WHERE age = 25"), "dave");
 }
 
-// Rolling back an UPDATE restores the heap but not the index, so the entry it
-// wrote is still there when the same UPDATE runs again. That is the row's own
-// entry, not a duplicate.
+// If something restores a row without telling the index, the entry the UPDATE
+// wrote is still there when it runs again. That is the row's own entry, not a
+// duplicate.
 TEST_F(ExecutorTest, RepeatingAnUndoneUpdateIsNotADuplicate) {
   ASSERT_TRUE(Run("CREATE INDEX idx_age ON users (age)").ok());
   TableInfo* users = catalog_->GetTable("users");
@@ -1507,7 +1507,7 @@ TEST_F(ExecutorTest, RepeatingAnUndoneUpdateIsNotADuplicate) {
   ASSERT_TRUE(original.ok());
 
   ASSERT_TRUE(Run("UPDATE users SET age = 40 WHERE name = 'alice'").ok());
-  // What a rollback does: put the old row back, tell the index nothing.
+  // Straight to the heap, so the index never hears about it.
   ASSERT_TRUE(users->heap->UpdateTuple(alice, original.value(), nullptr).ok());
 
   const auto again = Run("UPDATE users SET age = 40 WHERE name = 'alice'");

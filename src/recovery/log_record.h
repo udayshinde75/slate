@@ -81,6 +81,15 @@ struct LogRecord {
   // try to allocate gigabytes.
   static constexpr uint32_t kMaxRecordSize = 4u * 1024 * 1024;
 
+  // Flag: this record exists for undo, and redo must pass over it. See
+  // BPlusTree::SplitLeafAndInsert, whose page images redo the insert but give
+  // undo nothing to reverse.
+  static constexpr uint16_t kUndoOnly = 1;
+  // Flags: the before / after image is not a row but an encoded RID -- the slot
+  // forwards to wherever the row moved. A CLR's image is its after image.
+  static constexpr uint16_t kBeforeIsForward = 2;
+  static constexpr uint16_t kAfterIsForward = 4;
+
   lsn_t lsn = kInvalidLsn;
   lsn_t prev_lsn = kInvalidLsn;
   txn_id_t txn_id = kInvalidTxnId;
@@ -139,8 +148,17 @@ struct LogRecord {
   // undone) and undo resumes at undo_next_lsn, skipping what was already
   // compensated. Without them, repeated crashes during recovery would undo the
   // same action many times, which for non-idempotent operations is corruption.
+  //
+  // `after` is the row as undo left it, and EMPTY means undo removed the row (it
+  // compensated an insert). An invalid `rid` marks a step redo has nothing to do
+  // for: undoing an index change logs the tree's own records as it goes.
   static LogRecord Clr(txn_id_t txn, lsn_t prev, RID rid, lsn_t undo_next,
                        std::span<const std::byte> after);
+
+  // True when redo has a page to apply this record to.
+  [[nodiscard]] bool NeedsRedo() const noexcept {
+    return IsRedoable(type) && (flags & kUndoOnly) == 0 && page_id != kInvalidPageId;
+  }
 
   [[nodiscard]] size_t EncodedSize() const;
 
