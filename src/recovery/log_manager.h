@@ -72,7 +72,8 @@ class LogManager final : public LogFlushInterface {
   LogManager(const LogManager&) = delete;
   LogManager& operator=(const LogManager&) = delete;
 
-  // Assigns the record its LSN (its byte offset) and buffers it. Returns
+  // Assigns the record its LSN and buffers it. An LSN is the record's offset in
+  // the log as if nothing had ever been discarded from the front of it. Returns
   // without touching the disk: durability is a separate, explicit step.
   Result<lsn_t> Append(LogRecord& record);
 
@@ -97,12 +98,23 @@ class LogManager final : public LogFlushInterface {
   // half-written, so nothing appended since lies beyond that point.
   [[nodiscard]] Result<std::vector<LogRecord>> ReadFrom(lsn_t start) const;
 
+  // Discards every record, and carries on from the same LSN: pages remember the
+  // LSN that last changed them, so it must never go backwards. Precondition:
+  // nothing needs the log any more. No transaction is open and every page is on
+  // disk. After a crash at any point there is either the whole old log or the
+  // new, empty one. The next record gets an LSN of `at_least` or more.
+  Status Reset(lsn_t at_least = 0);
+
+  // What the file holds, and the LSN of its first byte.
+  [[nodiscard]] uint64_t size_bytes() const { return next_lsn() - origin_; }
+  [[nodiscard]] lsn_t origin() const noexcept { return origin_; }
+
   Status Close();
   [[nodiscard]] LogStats stats() const;
 
  private:
   LogManager() = default;
-  Status WriteWalHeader();
+  Status WriteWalHeader(FileHandle* file, lsn_t origin) const;
   Status ValidateWalHeader(uint64_t file_size);
   // The offset just past the last readable record in a log of `file_size` bytes.
   Result<uint64_t> FindEndOfRecords(uint64_t file_size) const;
@@ -130,7 +142,9 @@ class LogManager final : public LogFlushInterface {
 
   std::vector<std::byte> active_;        // appenders write here
   std::vector<std::byte> staging_;       // writer drains this
-  uint64_t active_base_lsn_ = 0;         // file offset of active_[0]
+  uint64_t active_base_lsn_ = 0;         // LSN of active_[0]
+  // LSN minus file offset. Changes only in Reset(), when nobody else is here.
+  std::atomic<lsn_t> origin_{0};
   bool flush_in_progress_ = false;
   // Once a flush fails, every later one fails with the same error, until the log
   // is reopened. The lost buffer leaves a hole, and recovery stops at a hole: a

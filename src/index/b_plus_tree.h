@@ -63,6 +63,10 @@ class IndexIterator {
  private:
   friend class BPlusTree;
   IndexIterator(const BPlusTree* tree, page_id_t page, uint16_t index);
+  // At the end because something failed. Compares equal to End(), so a scan has
+  // to look at status() once it stops.
+  explicit IndexIterator(Status failed) : status_(std::move(failed)) {}
+  [[nodiscard]] bool CheckIsLeaf(std::span<const std::byte> page);
   void Materialize();
   // Mirror of Materialize for backward movement across page boundaries.
   void MaterializeBackward();
@@ -94,12 +98,10 @@ class BPlusTree {
   // being moved is not concurrently in use.
   BPlusTree(BPlusTree&& other) noexcept
       : structure_latch_(std::move(other.structure_latch_)),
-        root_changed_(std::move(other.root_changed_)),
         log_(other.log_),
         txn_(other.txn_),
-        index_oid_(other.index_oid_),
         pool_(other.pool_),
-        root_page_id_(other.root_page_id_.load(std::memory_order_relaxed)),
+        root_page_id_(other.root_page_id_),
         key_schema_(std::move(other.key_schema_)),
         rightmost_split_(other.rightmost_split_) {}
   BPlusTree& operator=(BPlusTree&&) noexcept = default;
@@ -131,24 +133,14 @@ class BPlusTree {
   // the tree. Without it the tree still works, but a crash leaves the heap
   // recovered and the index not -- which is silent wrong answers on every
   // subsequent index scan, not merely a lost index.
-  void set_log(LogManager* log, index_oid_t oid = 0) noexcept {
-    log_ = log;
-    index_oid_ = oid;
-  }
+  void set_log(LogManager* log) noexcept { log_ = log; }
   void set_txn(TxnContext* txn) noexcept { txn_ = txn; }
 
-  // Called whenever the root moves, which happens when the root splits.
-  //
-  // A callback rather than a catalog pointer: the tree is an access method and
-  // has no business knowing what a catalog is. Whoever owns both wires them
-  // together. Without a handler the new root is kept in memory only, and a
-  // crash afterwards leaves a reader descending into an interior subtree --
-  // seeing part of the index and reporting it as the whole.
-  using RootChangedFn = std::function<Status(page_id_t new_root)>;
-  void set_root_changed_handler(RootChangedFn fn) { root_changed_ = std::move(fn); }
-
+  // Fixed when the index is created, and so its identity: the catalog and the log
+  // both refer to an index by this page. Splitting and merging change what is on
+  // the page, never which page it is.
   [[nodiscard]] page_id_t root_page_id() const noexcept {
-    return root_page_id_.load(std::memory_order_relaxed);
+    return root_page_id_;
   }
   [[nodiscard]] const KeySchema& key_schema() const noexcept { return key_schema_; }
   [[nodiscard]] BufferPoolManager* pool() const noexcept { return pool_; }
@@ -171,6 +163,8 @@ class BPlusTree {
   [[nodiscard]] Result<uint32_t> Height() const;
   [[nodiscard]] Result<uint64_t> CountEntries() const;
   [[nodiscard]] Result<uint32_t> CountPages() const;
+  // Every page the index occupies, root included.
+  [[nodiscard]] Result<std::vector<page_id_t>> PageIds() const;
   // Mean fraction of usable bytes in use across leaves: the density figure that
   // the 90/10 split rule exists to improve.
   [[nodiscard]] Result<double> LeafFillFactor() const;
@@ -184,9 +178,11 @@ class BPlusTree {
   // Call with the page's write latch still held.
   Status LogAndStamp(LogRecord record, std::span<std::byte> page_bytes, page_id_t page_id);
 
-  // Logs the full after-image of a page changed by a split or merge. Redo-only:
-  // see LogRecord::BTreeSmo.
-  Status LogSmo(std::span<std::byte> page_bytes, page_id_t page_id);
+  // A split or merge in progress; see the .cpp.
+  class StructureChange;
+
+  // The leaf that owns `key`, read-latched.
+  Result<ReadPageGuard> FindLeaf(std::span<const std::byte> key) const;
 
   // Serializes writers across the whole tree.
   //
@@ -200,9 +196,6 @@ class BPlusTree {
   // benchmark gives crabbing something to beat. Shipping a coarse lock you can
   // measure beats shipping a fine one you cannot yet trust.
   //
-  // Recursive because SplitLeafAndInsert calls InsertIntoParent, which can
-  // recurse to the root, and root replacement re-enters through
-  // root_changed_.
   // Serializes STRUCTURE-MODIFYING writers only.
   //
   // Step two of three. Step one held this across every insert and remove, which
@@ -225,10 +218,8 @@ class BPlusTree {
   std::unique_ptr<std::recursive_mutex> structure_latch_ =
       std::make_unique<std::recursive_mutex>();
 
-  RootChangedFn root_changed_;
   LogManager* log_ = nullptr;
   TxnContext* txn_ = nullptr;
-  index_oid_t index_oid_ = 0;
 
   struct PathEntry {
     page_id_t page_id;
@@ -245,27 +236,17 @@ class BPlusTree {
 
   Status SplitLeafAndInsert(page_id_t leaf_id, std::span<const std::byte> key, RID rid,
                             std::vector<PathEntry>* path);
-  Status InsertIntoParent(std::vector<PathEntry>* path, const EncodedKey& separator,
-                          page_id_t right_child);
-  Status Rebalance(std::vector<PathEntry>* path, page_id_t node_id);
+  Status InsertIntoParent(StructureChange* change, std::vector<PathEntry>* path,
+                          const EncodedKey& separator, page_id_t right_child);
+  Status Rebalance(StructureChange* change, std::vector<PathEntry>* path, page_id_t node_id);
   Status ValidateSubtree(page_id_t page_id, std::span<const std::byte> lower_bound,
                          bool has_lower, std::span<const std::byte> upper_bound, bool has_upper,
                          uint16_t expected_level, bool is_root, uint32_t* leaf_depth,
                          uint32_t depth) const;
 
   BufferPoolManager* pool_ = nullptr;
-  // Read by EVERY descent and written when the root splits, so it must be
-  // atomic even though the write is rare and happens under the structure latch.
-  // The readers do not hold that latch -- that is the whole point of the
-  // optimistic path -- so an unsynchronised page_id_t here is a genuine data
-  // race. TSan reported it; the tests passed anyway, which is why TSan is the
-  // check that counts for concurrency work.
-  //
-  // Relaxed is sufficient: the value is a page id, and everything reached
-  // through it is protected by that page's own latch, which supplies the
-  // ordering. A stale root simply sends a reader down a subtree that is still
-  // valid, and LeafCoversKey catches the case where the key has moved.
-  std::atomic<page_id_t> root_page_id_{kInvalidPageId};
+  // Written once, by Create().
+  page_id_t root_page_id_ = kInvalidPageId;
   KeySchema key_schema_;
   bool rightmost_split_ = true;
 };

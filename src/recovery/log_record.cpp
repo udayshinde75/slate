@@ -18,7 +18,7 @@ constexpr size_t kOffFlags = 30;
 // Payload layout for data records, starting at kHeaderSize:
 //   0  4  page_id      the page this record MODIFIES
 //   4  2  slot_id
-//   6  4  index_oid
+//   6  4  index_root
 //  30  4  rid_page_id  -- separate from page_id; see the note below
 //  10  8  undo_next_lsn   (CLRs only; kInvalidLsn elsewhere)
 //  18  4  before_len
@@ -158,32 +158,61 @@ LogRecord LogRecord::Delete(txn_id_t txn, lsn_t prev, RID rid,
   return r;
 }
 
-LogRecord LogRecord::IndexInsert(txn_id_t txn, lsn_t prev, index_oid_t index, page_id_t leaf,
+LogRecord LogRecord::IndexInsert(txn_id_t txn, lsn_t prev, page_id_t index, page_id_t leaf,
                                  std::span<const std::byte> key, RID rid) {
   LogRecord r = Basic(LogRecordType::kIndexInsert, txn, prev);
   r.page_id = leaf;
-  r.index_oid = index;
+  r.index_root = index;
   r.rid = rid;
   r.after_image.assign(key.begin(), key.end());
   return r;
 }
 
-LogRecord LogRecord::IndexDelete(txn_id_t txn, lsn_t prev, index_oid_t index, page_id_t leaf,
+LogRecord LogRecord::IndexDelete(txn_id_t txn, lsn_t prev, page_id_t index, page_id_t leaf,
                                  std::span<const std::byte> key, RID rid) {
   LogRecord r = Basic(LogRecordType::kIndexDelete, txn, prev);
   r.page_id = leaf;
-  r.index_oid = index;
+  r.index_root = index;
   r.rid = rid;
   r.before_image.assign(key.begin(), key.end());
   return r;
 }
 
-LogRecord LogRecord::BTreeSmo(txn_id_t txn, lsn_t prev, page_id_t page,
-                              std::span<const std::byte> page_image) {
-  LogRecord r = Basic(LogRecordType::kBTreeSmo, txn, prev);
-  r.page_id = page;
-  r.after_image.assign(page_image.begin(), page_image.end());
-  return r;
+LogRecord LogRecord::BTreeSmo(txn_id_t txn, lsn_t prev) {
+  return Basic(LogRecordType::kBTreeSmo, txn, prev);
+}
+
+namespace {
+constexpr size_t kPageImageStride = sizeof(uint32_t) + kPageSize;
+}  // namespace
+
+void LogRecord::AddPageImage(page_id_t page, std::span<const std::byte> image) {
+  if (after_image.empty()) page_id = page;
+  const size_t at = after_image.size();
+  after_image.resize(at + sizeof(uint32_t));
+  StoreU32(after_image.data() + at, page);
+  after_image.insert(after_image.end(), image.begin(), image.end());
+}
+
+size_t LogRecord::PageImageCount() const noexcept {
+  // A partial image would mean a malformed record, which redo then rejects.
+  return after_image.size() % kPageImageStride == 0 ? after_image.size() / kPageImageStride : 0;
+}
+
+page_id_t LogRecord::PageImageId(size_t i) const {
+  return LoadU32(after_image.data() + i * kPageImageStride);
+}
+
+std::span<const std::byte> LogRecord::PageImage(size_t i) const {
+  return std::span{after_image}.subspan(i * kPageImageStride + sizeof(uint32_t), kPageSize);
+}
+
+std::vector<page_id_t> LogRecord::RedoPages() const {
+  if (!NeedsRedo()) return {};
+  if (type != LogRecordType::kBTreeSmo) return {page_id};
+  std::vector<page_id_t> pages;
+  for (size_t i = 0; i < PageImageCount(); ++i) pages.push_back(PageImageId(i));
+  return pages;
 }
 
 LogRecord LogRecord::Clr(txn_id_t txn, lsn_t prev, RID rid, lsn_t undo_next,
@@ -202,6 +231,12 @@ LogRecord LogRecord::LinkPage(txn_id_t txn, lsn_t prev, page_id_t predecessor,
   r.page_id = predecessor;
   r.after_image.resize(sizeof(uint32_t));
   StoreU32(r.after_image.data(), successor);
+  return r;
+}
+
+LogRecord LogRecord::FormatPage(txn_id_t txn, lsn_t prev, page_id_t page) {
+  LogRecord r = LinkPage(txn, prev, page, kInvalidPageId);
+  r.flags |= kFormatPage;
   return r;
 }
 
@@ -232,7 +267,7 @@ Status LogRecord::EncodeInto(std::span<std::byte> out) const {
   StoreU32(pay + 0, page_id != kInvalidPageId ? page_id : rid.page_id);
   StoreU16(pay + 4, rid.slot_id);
   StoreU32(pay + 26, rid.page_id);
-  StoreU32(pay + 6, index_oid);
+  StoreU32(pay + 6, index_root);
   StoreU64(pay + 10, undo_next_lsn);
   StoreU32(pay + 18, static_cast<uint32_t>(before_image.size()));
   StoreU32(pay + 22, static_cast<uint32_t>(after_image.size()));
@@ -292,7 +327,7 @@ Result<LogRecord> LogRecord::Decode(std::span<const std::byte> bytes) {
   r.page_id = page;
   const page_id_t rid_page = LoadU32(pay + 26);
   r.rid = RID{rid_page != kInvalidPageId ? rid_page : page, LoadU16(pay + 4)};
-  r.index_oid = LoadU32(pay + 6);
+  r.index_root = LoadU32(pay + 6);
   r.undo_next_lsn = LoadU64(pay + 10);
   const uint32_t before_len = LoadU32(pay + 18);
   const uint32_t after_len = LoadU32(pay + 22);

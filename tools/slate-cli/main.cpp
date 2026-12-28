@@ -5,9 +5,11 @@
 #include "api/database.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace slate {
@@ -70,6 +72,49 @@ void PrintHelp(std::ostream& out) {
       << "\nSQL statements end with a semicolon and may span lines.\n";
 }
 
+// Removes the first complete statement, up to and including its semicolon, from
+// `pending` and returns it; empty when there is none yet. A semicolon inside
+// quotes or a comment ends nothing.
+std::string TakeStatement(std::string* pending) {
+  const std::string& text = *pending;
+  char quote = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (quote != 0) {
+      if (c == quote) quote = 0;   // '' closes and opens again, which is the same
+    } else if (c == '\'' || c == '"') {
+      quote = c;
+    } else if (c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+      while (i < text.size() && text[i] != '\n') ++i;
+    } else if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+      const size_t end = text.find("*/", i + 2);
+      if (end == std::string::npos) return "";
+      i = end + 1;
+    } else if (c == ';') {
+      std::string statement = text.substr(0, i + 1);
+      pending->erase(0, i + 1);
+      return statement;
+    }
+  }
+  return "";
+}
+
+// Nothing but white space, stray semicolons and comments.
+bool IsBlank(std::string_view text) {
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text.substr(i).starts_with("--")) {
+      while (i < text.size() && text[i] != '\n') ++i;
+    } else if (text.substr(i).starts_with("/*")) {
+      const size_t end = text.find("*/", i + 2);
+      if (end == std::string_view::npos) return false;
+      i = end + 1;
+    } else if (std::isspace(static_cast<unsigned char>(text[i])) == 0 && text[i] != ';') {
+      return false;
+    }
+  }
+  return true;
+}
+
 Status RunDotCommand(const std::string& line, Connection* connection, std::ostream& out) {
   const size_t space = line.find(' ');
   const std::string command = line.substr(0, space);
@@ -87,10 +132,31 @@ Status RunDotCommand(const std::string& line, Connection* connection, std::ostre
   }
   if (command == ".schema") {
     if (argument.empty()) return Status::InvalidArgument("usage: .schema <table>");
+    const std::vector<Value> name{Value::Varchar(argument)};
     auto result = connection->Execute(
-        "SELECT name, type_id, nullable FROM slate_columns");
+        "SELECT c.name, c.type_id, c.max_length, c.nullable, c.default_value "
+        "FROM slate_columns c JOIN slate_tables t ON t.table_oid = c.table_oid "
+        "WHERE LOWER(t.name) = LOWER(?) ORDER BY c.ordinal",
+        name);
     if (!result.ok()) return std::move(result).status();
-    PrintResult(result.value(), out);
+    if (result.value().rows.empty()) return Status::NotFound("no such table: " + argument);
+    QueryResult shown;
+    shown.has_result_set = true;
+    shown.column_names = {"column", "type", "nullable", "default"};
+    for (const Row& column : result.value().rows) {
+      std::string type = TypeName(static_cast<TypeId>(column.values[1].AsInteger()));
+      if (column.values[2].AsInteger() > 0) {
+        type += "(" + std::to_string(column.values[2].AsInteger()) + ")";
+      }
+      Row row;
+      row.values.push_back(row.Own(column.values[0].AsString()));
+      row.values.push_back(row.Own(type));
+      row.values.push_back(row.Own(column.values[3].AsBoolean() ? "yes" : "no"));
+      row.values.push_back(column.values[4].IsNull() ? Value{}
+                                                     : row.Own(column.values[4].AsString()));
+      shown.rows.push_back(std::move(row));
+    }
+    PrintResult(shown, out);
     return Status::Ok();
   }
   if (command == ".explain") {
@@ -145,18 +211,20 @@ int Main(int argc, char** argv) {
     pending += line;
     pending += '\n';
     // Statements are terminated by a semicolon, which is what lets them span
-    // lines -- the single most useful property of an interactive SQL shell.
-    const size_t semicolon = pending.find_last_not_of(" \t\n");
-    if (semicolon == std::string::npos || pending[semicolon] != ';') continue;
-
-    auto result = connection.value()->Execute(pending);
-    pending.clear();
-    if (!result.ok()) {
-      std::cout << "Error: " << result.status().message() << '\n';
-      continue;
+    // lines, and lets one line hold several.
+    for (std::string sql = TakeStatement(&pending); !sql.empty(); sql = TakeStatement(&pending)) {
+      if (IsBlank(sql)) continue;
+      auto result = connection.value()->Execute(sql);
+      if (!result.ok()) {
+        std::cout << "Error: " << result.status().message() << '\n';
+        continue;
+      }
+      PrintResult(result.value(), std::cout);
     }
-    PrintResult(result.value(), std::cout);
+    if (IsBlank(pending)) pending.clear();
   }
+  // Input ended in the middle of a statement: say so rather than drop it unseen.
+  if (!pending.empty()) std::cout << "Error: the last statement has no semicolon; not run\n";
 
   if (Status s = database.value()->Close(); !s.ok()) {
     std::fprintf(stderr, "close failed: %s\n", s.ToString().c_str());

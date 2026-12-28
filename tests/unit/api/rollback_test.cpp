@@ -6,6 +6,7 @@
 // just counts rows; what it breaks is their agreement.
 #include "api/database.h"
 #include "engine/engine.h"
+#include "recovery/log_manager.h"
 
 #include <gtest/gtest.h>
 #include <signal.h>
@@ -140,14 +141,19 @@ class RollbackTest : public ::testing::Test {
     }
     int status = 0;
     ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-    ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
-        << "child did not reach the crash: exit " << WEXITSTATUS(status);
-    if (before_reopen) before_reopen();
-    Open();
+    const bool crashed = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+    if (crashed && before_reopen) before_reopen();
+    Open();   // even after a failure, so that the test can go on using it
+    ASSERT_TRUE(crashed) << "child did not reach the crash: exit " << WEXITSTATUS(status);
   }
   // For use in the child, where a gtest assertion would go unseen.
   static void Must(Connection* connection, const std::string& sql) {
-    if (!connection->Execute(sql).ok()) ::_exit(22);
+    const Status s = connection->Execute(sql).status();
+    if (!s.ok()) {
+      std::fprintf(stderr, "in the child: %s: %s\n", sql.substr(0, 100).c_str(),
+                   s.ToString().c_str());
+      ::_exit(22);
+    }
   }
   // Uncommitted records only matter to recovery once they are on disk. In real
   // use another session's commit puts them there; this does it directly.
@@ -159,6 +165,30 @@ class RollbackTest : public ::testing::Test {
   std::unique_ptr<Database> database_;
   std::unique_ptr<Connection> connection_;
 };
+
+// ===========================================================================
+// One engine per file
+// ===========================================================================
+TEST_F(RollbackTest, ADatabaseThatIsOpenCannotBeOpenedAgain) {
+  MakeTable();
+  auto second = Database::Open(dir_ / "r.slate", Options());
+  ASSERT_FALSE(second.ok());
+  EXPECT_NE(second.status().ToString().find("already open"), std::string::npos);
+
+  const pid_t pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) ::_exit(Database::Open(dir_ / "r.slate", Options()).ok() ? 1 : 0);
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "another process got in";
+
+  // The refused attempts changed nothing, and closing lets the next one in.
+  Ok("INSERT INTO t VALUES (4, 40)");
+  ASSERT_TRUE(database_->Close().ok());
+  Shut();
+  Open();
+  EXPECT_EQ(Rows("SELECT COUNT(*) FROM t"), "4");
+}
 
 // ===========================================================================
 // ROLLBACK
@@ -248,18 +278,139 @@ TEST_F(RollbackTest, AFailedStatementInATransactionUndoesOnlyItself) {
 
 // An index is not itself rolled back, so one built from this transaction's own
 // uncommitted rows would keep them after the rollback.
-TEST_F(RollbackTest, CreateIndexIsRefusedAfterUncommittedChanges) {
+// CREATE and DROP belong to the transaction like anything else.
+TEST_F(RollbackTest, TakesBackEveryKindOfDdl) {
   MakeTable();
-  Ok("CREATE TABLE u (n INTEGER)");
+  const std::string before = Rows("SELECT * FROM slate_tables") + "/" +
+                             Rows("SELECT * FROM slate_columns") + "/" +
+                             Rows("SELECT * FROM slate_indexes");
+  const std::vector<std::vector<std::string>> cases = {
+      {"DROP TABLE t"},
+      {"INSERT INTO t VALUES (4, 40)", "DROP TABLE t"},
+      {"DROP TABLE t", "CREATE TABLE t (other VARCHAR(9))", "INSERT INTO t VALUES ('x')"},
+      {"DROP INDEX t_id", "INSERT INTO t VALUES (1, 1), (1, 1)"},
+      {"DELETE FROM t WHERE id = 1", "DROP INDEX t_v", "CREATE INDEX t_v ON t (id)"},
+      {"CREATE TABLE u (n INTEGER PRIMARY KEY)", "INSERT INTO u VALUES (1), (2)"},
+      {"CREATE TABLE u (n INTEGER)", "DROP TABLE u"},
+      {"INSERT INTO t VALUES (5, 50)", "CREATE INDEX extra ON t (v)",
+       "UPDATE t SET v = v + 1"},
+      {InsertRange(100, 3000), "CREATE INDEX extra ON t (v)", "DROP TABLE t"},
+  };
+  for (const auto& statements : cases) {
+    Ok("BEGIN");
+    for (const std::string& sql : statements) Ok(sql);
+    Ok("ROLLBACK");
+    const std::string context = "after rolling back: " + statements.back();
+    EXPECT_EQ(Rows("SELECT * FROM slate_tables") + "/" + Rows("SELECT * FROM slate_columns") +
+                  "/" + Rows("SELECT * FROM slate_indexes"),
+              before) << context;
+    EXPECT_EQ(Rows("SELECT id, v FROM t ORDER BY id"), "1|10;2|20;3|20") << context;
+    ExpectIndexMatchesHeap(context);
+  }
+  // The same, ended by a crash instead.
+  for (const auto& statements : cases) {
+    Crash([&](Database* database, Connection* connection) {
+      Must(connection, "BEGIN");
+      for (const std::string& sql : statements) Must(connection, sql);
+      FlushLog(database);
+    });
+    const std::string context = "after a crash in: " + statements.back();
+    EXPECT_EQ(Rows("SELECT * FROM slate_tables") + "/" + Rows("SELECT * FROM slate_columns") +
+                  "/" + Rows("SELECT * FROM slate_indexes"),
+              before) << context;
+    EXPECT_EQ(Rows("SELECT id, v FROM t ORDER BY id"), "1|10;2|20;3|20") << context;
+    ExpectIndexMatchesHeap(context);
+  }
+}
+
+TEST_F(RollbackTest, AFailedDdlStatementUndoesOnlyItself) {
+  MakeTable();
   Ok("BEGIN");
-  Ok("CREATE INDEX u_early ON u (n)");   // nothing changed yet, so nothing to go wrong
-  Ok("INSERT INTO u VALUES (1)");
-  const Status refused = Try("CREATE INDEX u_late ON u (n)");
-  ASSERT_FALSE(refused.ok());
-  EXPECT_NE(refused.ToString().find("COMMIT"), std::string::npos)
-      << "the message must say what to do: " << refused.ToString();
+  Ok("CREATE TABLE u (n INTEGER)");
+  Ok("INSERT INTO u VALUES (1), (1)");
+  EXPECT_FALSE(Try("CREATE UNIQUE INDEX u_n ON u (n)").ok());
+  Ok("CREATE INDEX u_n ON u (n)");
   Ok("COMMIT");
-  Ok("CREATE INDEX u_late ON u (n)");
+  EXPECT_EQ(Rows("SELECT n FROM u WHERE n = 1"), "1;1");
+}
+
+// Pages of a dropped table are used again, and the log still holds their old
+// contents. Replaying it must not bring those back into their new owner.
+TEST_F(RollbackTest, ReusedPagesOfADroppedTableHoldOnlyTheNewRows) {
+  for (const bool shutdown_first : {false, true}) {
+    Ok("CREATE TABLE a (n INTEGER PRIMARY KEY, pad VARCHAR(200))");
+    std::string fill = "INSERT INTO a VALUES ";
+    for (int i = 0; i < 1500; ++i) {
+      fill += (i > 0 ? ",(" : "(") + std::to_string(i) + ",'" + std::string(150, 'a') + "')";
+    }
+    Ok(fill);
+    if (shutdown_first) {
+      Shut();
+      Open();
+    }
+    Crash([&](Database* database, Connection* connection) {
+      const auto pages = [&] { return database->engine()->disk()->page_count(); };
+      const auto before = pages();
+      Must(connection, "DROP TABLE a");
+      Must(connection, "CREATE TABLE b (n INTEGER PRIMARY KEY, pad VARCHAR(200))");
+      std::string sql = fill;
+      sql.replace(sql.find("INTO a"), 6, "INTO b");
+      Must(connection, sql);
+      if (pages() > before + 5) ::_exit(25);   // the space must really be reused
+    });
+    EXPECT_EQ(Rows("SELECT COUNT(*), MIN(n), MAX(n) FROM b"), "1500|0|1499");
+    EXPECT_EQ(Rows("SELECT n FROM b WHERE n = 700"), "700");
+    EXPECT_FALSE(Try("SELECT * FROM a").ok());
+    Ok("DROP TABLE b");
+  }
+}
+
+// The log cut off at every point around index splits and merges, as a power cut
+// would leave it. Whatever survives, index and table must agree.
+TEST_F(RollbackTest, NoCrashPointDamagesAnIndex) {
+  Ok("CREATE TABLE t (id INTEGER, v INTEGER)");
+  Ok("CREATE UNIQUE INDEX t_id ON t (id)");
+  Ok("CREATE INDEX t_v ON t (v)");
+  Shut();
+  // What a clean shutdown wrote is safe on disk, so no crash can cut before it.
+  const uint64_t settled = fs::file_size(dir_ / "r.slate.wal");
+  Open();
+  Crash([&](Database* database, Connection* connection) {
+    Must(connection, InsertRange(0, 1200));
+    Must(connection, "DELETE FROM t WHERE id > 150 AND id < 1100");
+    Must(connection, "BEGIN");
+    Must(connection, InsertRange(2000, 2600));
+    FlushLog(database);
+    fs::copy(dir_, dir_ / "copy");   // before recovery touches it
+  });
+  Shut();
+
+  std::vector<uint64_t> cuts;
+  {
+    auto log = LogManager::Open(dir_ / "copy" / "r.slate.wal");
+    ASSERT_TRUE(log.ok()) << log.status().ToString();
+    auto records = log.value()->ReadFrom(kWalHeaderSize);
+    ASSERT_TRUE(records.ok()) << records.status().ToString();
+    const std::vector<LogRecord>& all = records.value();
+    for (size_t i = 0; i < all.size(); ++i) {
+      const bool near_split = all[i].type == LogRecordType::kBTreeSmo ||
+                              (i > 0 && all[i - 1].type == LogRecordType::kBTreeSmo);
+      if (all[i].lsn < settled) continue;
+      if (near_split || i % 400 == 0) cuts.push_back(all[i].lsn);
+    }
+  }
+  ASSERT_GT(cuts.size(), 30u);
+  for (const uint64_t cut : cuts) {
+    fs::copy(dir_ / "copy" / "r.slate", dir_ / "r.slate", fs::copy_options::overwrite_existing);
+    fs::copy(dir_ / "copy" / "r.slate.wal", dir_ / "r.slate.wal",
+             fs::copy_options::overwrite_existing);
+    fs::resize_file(dir_ / "r.slate.wal", cut);
+    Open();
+    ASSERT_FALSE(HasFatalFailure()) << "log cut at " << cut;
+    ExpectIndexMatchesHeap("log cut at " + std::to_string(cut));
+    Shut();
+  }
+  Open();
 }
 
 // Random transactions, half of them abandoned, against a model that only keeps
@@ -397,7 +548,7 @@ TEST_F(MovedRowTest, RollbackPutsThemBack) {
   // first case and a forward pointer in the second.
   for (int round = 0; round < 2; ++round) {
     const std::string before = All();
-    for (const std::string change : {
+    for (const std::string& change : {
              Grow('b', 900, "id < 40"),                 // moves, or moves again
              Grow('c', 100, "id < 40"),                 // fits where it already is
              std::string("DELETE FROM w WHERE id < 40"),
@@ -492,7 +643,8 @@ TEST_F(RollbackTest, TheFirstTransactionEverIsNotSpecial) {
     Must(connection, "INSERT INTO fresh VALUES (1)");
     FlushLog(database);
   });
-  EXPECT_EQ(Rows("SELECT COUNT(*) FROM fresh"), "0") << "never committed";
+  EXPECT_EQ(Rows("SELECT COUNT(*) FROM slate_tables WHERE name = 'fresh'"), "0")
+      << "never committed";
 }
 
 // Pages are freed on disk at once, ahead of the log. Losing the end of the log
@@ -597,6 +749,9 @@ TEST_F(RollbackTest, CommitsSurviveAShutdownThatRanOutOfDisk) {
 // transaction drew the same id.
 TEST_F(RollbackTest, AnOldCommitDoesNotVouchForANewTransaction) {
   MakeTable();
+  // A table each for the connections below, which would otherwise wait for one
+  // another.
+  for (int i = 20; i < 32; ++i) Ok("CREATE TABLE t" + std::to_string(i) + " (id INTEGER)");
   Crash([](Database*, Connection* connection) {
     for (int i = 10; i < 16; ++i) {
       Must(connection, "INSERT INTO t VALUES (" + std::to_string(i) + ", 1)");
@@ -608,10 +763,12 @@ TEST_F(RollbackTest, AnOldCommitDoesNotVouchForANewTransaction) {
     for (int i = 20; i < 32; ++i) {
       open.push_back(database->Connect().value());
       Must(open.back().get(), "BEGIN");
-      Must(open.back().get(), "INSERT INTO t VALUES (" + std::to_string(i) + ", 1)");
+      const std::string n = std::to_string(i);
+      Must(open.back().get(), "INSERT INTO t" + n + " VALUES (" + n + ")");
     }
     FlushLog(database);
   });
+  for (int i = 20; i < 32; ++i) EXPECT_EQ(Rows("SELECT id FROM t" + std::to_string(i)), "");
   EXPECT_EQ(Rows("SELECT id FROM t ORDER BY id LIMIT 99"), "1;2;3;10;11;12;13;14;15");
   ExpectIndexMatchesHeap("after two crashes");
 }
@@ -640,6 +797,95 @@ TEST_F(RollbackTest, ACompletedRollbackSurvivesACrash) {
     });
     EXPECT_EQ(Rows("SELECT id, v FROM t ORDER BY id"), "1|10;2|20;3|20") << "crash " << crash;
     ExpectIndexMatchesHeap("crash " + std::to_string(crash));
+  }
+}
+
+// --- the log file ----------------------------------------------------------
+
+// Pages remember the LSN that last changed them. If numbering started again after
+// the log was lost, recovery would skip new changes as already done.
+TEST_F(RollbackTest, ALogDeletedAfterACleanCloseCostsNothing) {
+  MakeTable();
+  for (int i = 0; i < 20; ++i) Ok(InsertRange(100 + i * 10, 110 + i * 10));
+  Shut();
+  ASSERT_TRUE(fs::remove(dir_ / "r.slate.wal"));
+  Open();
+  const std::string before = Rows("SELECT COUNT(*) FROM t");
+  EXPECT_EQ(before, "203");
+  Crash([](Database*, Connection* connection) {
+    Must(connection, "INSERT INTO t VALUES (1000, 1)");
+    Must(connection, "DELETE FROM t WHERE id = 1");
+  });
+  EXPECT_EQ(Rows("SELECT COUNT(*) FROM t"), "203");
+  EXPECT_EQ(Rows("SELECT id FROM t WHERE id = 1000"), "1000");
+  ExpectIndexMatchesHeap("after losing the log");
+}
+
+TEST_F(RollbackTest, ALogDeletedAfterACrashIsReportedNotIgnored) {
+  MakeTable();
+  Shut();
+  Open();
+  Shut();
+  const fs::path wal = dir_ / "r.slate.wal";
+  const fs::path kept = dir_ / "kept.wal";
+  const pid_t child = ::fork();
+  if (child == 0) {
+    Open();
+    Must(connection_.get(), "INSERT INTO t VALUES (4, 40)");
+    ::kill(::getpid(), SIGKILL);
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFSIGNALED(status));
+  fs::rename(wal, kept);
+  auto refused = Database::Open(dir_ / "r.slate", Options());
+  ASSERT_FALSE(refused.ok());
+  EXPECT_NE(refused.status().ToString().find("missing"), std::string::npos)
+      << refused.status().ToString();
+  fs::rename(kept, wal);   // and refusing did no harm
+  Open();
+  EXPECT_EQ(Rows("SELECT v FROM t WHERE id = 4"), "40");
+}
+
+// Commits keep going while the log is emptied under them; wherever the crash
+// falls, every acknowledged one must be there.
+TEST_F(RollbackTest, CrashesAroundLogTrimmingLoseNothing) {
+  MakeTable();
+  for (int round = 0; round < 12; ++round) {
+    Shut();
+    int fds[2];
+    ASSERT_EQ(::pipe(fds), 0);
+    const pid_t child = ::fork();
+    if (child == 0) {
+      DatabaseOptions options = Options();
+      options.log_limit_bytes = 4096;
+      auto database = Database::Open(dir_ / "r.slate", options);
+      if (!database.ok()) ::_exit(3);
+      auto connection = database.value()->Connect().value();
+      for (int i = 0;; ++i) {
+        const int id = 1000 * (round + 1) + i % 1000;
+        if (i >= 1000) ::_exit(4);
+        Must(connection.get(), "INSERT INTO t VALUES (" + std::to_string(id) + ", 7)");
+        if (::write(fds[1], &id, sizeof id) != sizeof id) ::_exit(5);
+      }
+    }
+    ::close(fds[1]);
+    int last = 0;
+    int id = 0;
+    for (int i = 0; i < 60 + round * 7 && ::read(fds[0], &id, sizeof id) == sizeof id; ++i) last = id;
+    ::kill(child, SIGKILL);
+    while (::read(fds[0], &id, sizeof id) == sizeof id) last = id;   // acknowledged meanwhile
+    ::close(fds[0]);
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    Open();
+    ASSERT_TRUE(WIFSIGNALED(status)) << "exit " << WEXITSTATUS(status);
+    const int first = 1000 * (round + 1);
+    ASSERT_GT(last, first);
+    const std::string found = Rows("SELECT COUNT(*) FROM t WHERE id >= " + std::to_string(first) +
+                                   " AND id <= " + std::to_string(last));
+    EXPECT_EQ(found, std::to_string(last - first + 1)) << "round " << round;
+    ExpectIndexMatchesHeap("round " + std::to_string(round));
   }
 }
 

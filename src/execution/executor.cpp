@@ -1,10 +1,10 @@
 #include "executor.h"
 
 #include "../common/macros.h"
+#include "../common/value_cast.h"
 #include "../index/b_plus_tree.h"
 
 #include <algorithm>
-#include <cstring>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -31,8 +31,10 @@ class SeqScanExecutor final : public Executor {
   }
 
   Result<std::optional<Row>> Next() override {
-    if (iterator_ == table_->heap->End()) return std::optional<Row>{};
+    // Status first: an iterator that failed also compares equal to End(), and
+    // stopping there would pass off part of the table as all of it.
     SLATE_RETURN_IF_ERROR(iterator_.status());
+    if (iterator_ == table_->heap->End()) return std::optional<Row>{};
 
     Row row;
     const auto columns = static_cast<column_id_t>(table_->schema.column_count());
@@ -56,8 +58,8 @@ class SeqScanExecutor final : public Executor {
   [[nodiscard]] RID current_rid() const { return current_rid_; }
 
   Result<std::optional<std::pair<Row, RID>>> NextWithRid() {
-    if (iterator_ == table_->heap->End()) return std::optional<std::pair<Row, RID>>{};
     SLATE_RETURN_IF_ERROR(iterator_.status());
+    if (iterator_ == table_->heap->End()) return std::optional<std::pair<Row, RID>>{};
     const RID rid = iterator_.rid();
 
     Row row;
@@ -91,7 +93,10 @@ class SeqScanExecutor final : public Executor {
 Result<EncodedKey> EncodeIndexEntry(const KeySchema& key_schema, const std::vector<Value>& values,
                                     bool unique, const RID& rid) {
   SLATE_ASSIGN_OR_RETURN(EncodedKey key, EncodeKey(key_schema, values));
-  if (!unique) AppendRid(rid, &key);
+  // NULL is not equal to NULL, so a UNIQUE column may hold any number of them.
+  const bool has_null =
+      std::any_of(values.begin(), values.end(), [](const Value& v) { return v.IsNull(); });
+  if (!unique || has_null) AppendRid(rid, &key);
   return key;
 }
 
@@ -126,10 +131,19 @@ class IndexScanExecutor final : public Executor {
 
     EvalContext eval;
     eval.parameters = context_.parameters;
+    eval.string_arena = &strings_;
+    eval.subqueries = context_.subqueries;
+    eval.outer_values = context_.outer_values;
+    // Each value is converted to its COLUMN's type before it is encoded: the
+    // index compares bytes, and a BIGINT or DOUBLE literal has different ones.
     std::vector<Value> prefix;
-    for (const BoundExpr* expr : plan_->key_values) {
-      SLATE_ASSIGN_OR_RETURN(Value value, ExpressionEvaluator::Evaluate(expr, eval));
-      prefix.push_back(value);
+    for (size_t i = 0; i < plan_->key_values.size(); ++i) {
+      SLATE_ASSIGN_OR_RETURN(const Value value,
+                             ExpressionEvaluator::Evaluate(plan_->key_values[i], eval));
+      SLATE_ASSIGN_OR_RETURN(const std::optional<Value> key,
+                             EqualityIndexKey(value, key_schema_.columns()[i].type));
+      if (!key.has_value()) return Status::Ok();   // nothing stored can equal it
+      prefix.push_back(*key);
     }
 
     if (!prefix.empty()) {
@@ -141,18 +155,32 @@ class IndexScanExecutor final : public Executor {
     // memcmp on encoded bytes -- which is the whole reason the key codec
     // guarantees sign(memcmp(encode(a), encode(b))) == sign(compare(a, b)).
     if (plan_->lower != nullptr) {
-      std::vector<Value> lower_values = prefix;
-      SLATE_ASSIGN_OR_RETURN(Value value, ExpressionEvaluator::Evaluate(plan_->lower, eval));
-      lower_values.push_back(value);
-      SLATE_ASSIGN_OR_RETURN(lower_key_, EncodePartial(lower_values));
-      has_lower_ = true;
+      SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(plan_->lower, eval));
+      SLATE_ASSIGN_OR_RETURN(const IndexBound bound,
+                             LowerIndexBound(value, plan_->lower_inclusive,
+                                             key_schema_.columns()[prefix.size()].type));
+      if (bound.kind == IndexBound::Kind::kNothing) return Status::Ok();
+      if (bound.kind == IndexBound::Kind::kValue) {
+        std::vector<Value> lower_values = prefix;
+        lower_values.push_back(bound.value);
+        SLATE_ASSIGN_OR_RETURN(lower_key_, EncodePartial(lower_values));
+        has_lower_ = true;
+        lower_inclusive_ = bound.inclusive;
+      }
     }
     if (plan_->upper != nullptr) {
-      std::vector<Value> upper_values = prefix;
-      SLATE_ASSIGN_OR_RETURN(Value value, ExpressionEvaluator::Evaluate(plan_->upper, eval));
-      upper_values.push_back(value);
-      SLATE_ASSIGN_OR_RETURN(upper_key_, EncodePartial(upper_values));
-      has_upper_ = true;
+      SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(plan_->upper, eval));
+      SLATE_ASSIGN_OR_RETURN(const IndexBound bound,
+                             UpperIndexBound(value, plan_->upper_inclusive,
+                                             key_schema_.columns()[prefix.size()].type));
+      if (bound.kind == IndexBound::Kind::kNothing) return Status::Ok();
+      if (bound.kind == IndexBound::Kind::kValue) {
+        std::vector<Value> upper_values = prefix;
+        upper_values.push_back(bound.value);
+        SLATE_ASSIGN_OR_RETURN(upper_key_, EncodePartial(upper_values));
+        has_upper_ = true;
+        upper_inclusive_ = bound.inclusive;
+      }
     }
 
     tree_ = std::make_unique<BPlusTree>(
@@ -186,16 +214,15 @@ class IndexScanExecutor final : public Executor {
     // there is no lower bound at all. An exclusive bound starts past every entry
     // sharing its value, however many there are.
     EncodedKey start = has_lower_ ? lower_key_ : prefix_key_;
-    if (has_lower_ && !plan_->lower_inclusive) start = PastPrefix(std::move(start));
+    if (has_lower_ && !lower_inclusive_) start = PastPrefix(std::move(start));
 
-    for (auto it = start.empty() ? tree_->Begin() : tree_->Seek(start);
-         it != tree_->End(); ++it) {
-      SLATE_RETURN_IF_ERROR(it.status());
+    auto it = start.empty() ? tree_->Begin() : tree_->Seek(start);
+    for (; it != tree_->End(); ++it) {
       const std::span<const std::byte> key = it.key();
 
       if (has_upper_) {
         const int cmp = ComparePrefix(key, upper_key_);
-        if (cmp > 0 || (cmp == 0 && !plan_->upper_inclusive)) break;
+        if (cmp > 0 || (cmp == 0 && !upper_inclusive_)) break;
       }
       // Past the equality prefix means past every row this scan can match --
       // entries are ordered, so there is nothing further to find. With no
@@ -204,8 +231,11 @@ class IndexScanExecutor final : public Executor {
 
       Collect(it);
     }
-    return Status::Ok();
+    return it.status();   // a failed iterator stops the loop just as the end does
   }
+
+  // Which row Next() returned last. Not for an index-only scan.
+  [[nodiscard]] RID current_rid() const { return rids_[position_ - 1]; }
 
   Result<std::optional<Row>> Next() override {
     if (position_ >= rids_.size()) return std::optional<Row>{};
@@ -271,27 +301,26 @@ class IndexScanExecutor final : public Executor {
     // Start at the last entry the scan may return. An inclusive bound starts
     // past all of its duplicates; an exclusive one starts before the first.
     EncodedKey start = has_upper_ ? upper_key_ : prefix_key_;
-    if (!start.empty() && (!has_upper_ || plan_->upper_inclusive)) {
+    if (!start.empty() && (!has_upper_ || upper_inclusive_)) {
       start = PastPrefix(std::move(start));
     }
 
-    for (auto it = start.empty() ? tree_->Last() : tree_->SeekLast(start);
-         it != tree_->End(); --it) {
-      SLATE_RETURN_IF_ERROR(it.status());
+    auto it = start.empty() ? tree_->Last() : tree_->SeekLast(start);
+    for (; it != tree_->End(); --it) {
       const std::span<const std::byte> key = it.key();
 
       // SeekLast lands ON a unique index's exact match, so an exclusive upper
       // bound still has to skip it.
-      if (has_upper_ && !plan_->upper_inclusive && ComparePrefix(key, upper_key_) == 0) continue;
+      if (has_upper_ && !upper_inclusive_ && ComparePrefix(key, upper_key_) == 0) continue;
       if (has_lower_) {
         const int cmp = ComparePrefix(key, lower_key_);
-        if (cmp < 0 || (cmp == 0 && !plan_->lower_inclusive)) break;
+        if (cmp < 0 || (cmp == 0 && !lower_inclusive_)) break;
       }
       if (ComparePrefix(key, prefix_key_) != 0) break;
 
       Collect(it);
     }
-    return Status::Ok();
+    return it.status();   // a failed iterator stops the loop just as the end does
   }
 
   void Collect(const IndexIterator& it) {
@@ -345,6 +374,9 @@ class IndexScanExecutor final : public Executor {
   EncodedKey lower_key_;
   EncodedKey upper_key_;
   bool has_lower_ = false;
+  bool lower_inclusive_ = false;
+  bool upper_inclusive_ = false;
+  std::deque<std::string> strings_;
   bool has_upper_ = false;
   std::vector<RID> rids_;
   // Encoded keys, kept only for an index-only scan.
@@ -378,7 +410,8 @@ class FilterExecutor final : public Executor {
       eval.row_values = row->values;
       eval.group_key_count = group_key_count_;
       eval.string_arena = &strings_;
-      eval.subquery_results = context_.subquery_results;
+      eval.subqueries = context_.subqueries;
+      eval.outer_values = context_.outer_values;
 
       SLATE_ASSIGN_OR_RETURN(const Trilean verdict,
                              ExpressionEvaluator::EvaluatePredicate(predicate_, eval));
@@ -438,7 +471,8 @@ class ProjectionExecutor final : public Executor {
     // long as the row that refers to them.
     Row output;
     eval.string_arena = &output.computed_strings;
-    eval.subquery_results = context_.subquery_results;
+    eval.subqueries = context_.subqueries;
+    eval.outer_values = context_.outer_values;
     output.values.reserve(expressions_.size());
     for (const BoundExpr* expr : expressions_) {
       SLATE_ASSIGN_OR_RETURN(Value value, ExpressionEvaluator::Evaluate(expr, eval));
@@ -620,6 +654,9 @@ class NestedLoopJoinExecutor final : public Executor {
         if (plan_->condition != nullptr) {
           EvalContext eval;
           eval.parameters = context_.parameters;
+          eval.string_arena = &combined.computed_strings;
+          eval.subqueries = context_.subqueries;
+          eval.outer_values = context_.outer_values;
           eval.row_values = combined.values;
           SLATE_ASSIGN_OR_RETURN(const Trilean verdict,
                                  ExpressionEvaluator::EvaluatePredicate(plan_->condition, eval));
@@ -729,6 +766,7 @@ class HashJoinExecutor final : public Executor {
       : left_(std::move(left)), right_(std::move(right)), plan_(plan), context_(context) {
     names_ = left_->output_names();
     for (const std::string& name : right_->output_names()) names_.push_back(name);
+    check_condition_ = CountTerms(plan_->condition) != plan_->left_keys.size();
   }
 
   Status Init() override {
@@ -742,12 +780,14 @@ class HashJoinExecutor final : public Executor {
 
       EvalContext eval;
       eval.parameters = context_.parameters;
-      eval.subquery_results = context_.subquery_results;
+      eval.subqueries = context_.subqueries;
+      eval.outer_values = context_.outer_values;
       // The right input's columns start at 0 in its own row, but the join keys
       // were bound against the CONCATENATED row -- so probing uses an offset.
       std::vector<Value> padded(plan_->left_columns, Value{});
       for (const Value& value : row->values) padded.push_back(value);
       eval.row_values = padded;
+      eval.string_arena = &row->computed_strings;
 
       SLATE_ASSIGN_OR_RETURN(const std::string key, MakeKey(plan_->right_keys, eval));
       // A NULL key never matches anything, including another NULL, so those
@@ -757,8 +797,7 @@ class HashJoinExecutor final : public Executor {
         unmatched_right_.push_back(std::move(*row));
         continue;
       }
-      build_[key].push_back(std::move(*row));
-      matched_.emplace(key, false);
+      build_[key].push_back(Candidate{std::move(*row), false});
     }
     // Set AFTER the build phase: an iterator captured at construction would
     // point into an empty map.
@@ -770,8 +809,24 @@ class HashJoinExecutor final : public Executor {
     for (;;) {
       // Emit any remaining matches for the current left row.
       if (bucket_ != nullptr && bucket_position_ < bucket_->size()) {
-        SLATE_ASSIGN_OR_RETURN(Row combined,
-                               Combine(*left_row_, (*bucket_)[bucket_position_++]));
+        Candidate& candidate = (*bucket_)[bucket_position_++];
+        SLATE_ASSIGN_OR_RETURN(Row combined, Combine(*left_row_, candidate.row));
+        // Equal keys are only part of `a.x = b.y AND a.z > 5`. A pair the rest of
+        // the condition turns away has not matched, and an outer join must still
+        // pad it.
+        if (check_condition_) {
+          EvalContext eval;
+          eval.parameters = context_.parameters;
+          eval.subqueries = context_.subqueries;
+          eval.outer_values = context_.outer_values;
+          eval.row_values = combined.values;
+          eval.string_arena = &combined.computed_strings;
+          SLATE_ASSIGN_OR_RETURN(const Trilean verdict,
+                                 ExpressionEvaluator::EvaluatePredicate(plan_->condition, eval));
+          if (!ExpressionEvaluator::Passes(verdict)) continue;
+        }
+        left_matched_ = true;
+        candidate.matched = true;
         return std::optional<Row>{std::move(combined)};
       }
 
@@ -792,22 +847,31 @@ class HashJoinExecutor final : public Executor {
 
       EvalContext eval;
       eval.parameters = context_.parameters;
-      eval.subquery_results = context_.subquery_results;
+      eval.subqueries = context_.subqueries;
+      eval.outer_values = context_.outer_values;
       eval.row_values = left_row_->values;
+      eval.string_arena = &left_row_->computed_strings;
       SLATE_ASSIGN_OR_RETURN(const std::string key, MakeKey(plan_->left_keys, eval));
       if (key.empty()) continue;   // NULL key: no match possible
 
       auto found = build_.find(key);
       if (found == build_.end()) continue;
       bucket_ = &found->second;
-      left_matched_ = true;
-      matched_[key] = true;
     }
   }
 
   const std::vector<std::string>& output_names() const override { return names_; }
 
  private:
+  // How many terms AND joins.
+  static size_t CountTerms(const BoundExpr* expr) {
+    if (expr == nullptr) return 0;
+    if (expr->kind != BoundExprType::kBinaryOp) return 1;
+    const auto* binary = static_cast<const BoundBinaryOp*>(expr);
+    if (binary->op != BinaryOp::kAnd) return 1;
+    return CountTerms(binary->left) + CountTerms(binary->right);
+  }
+
   // Renders the join key. Returns empty when any key value is NULL, because a
   // NULL never equals anything -- not even another NULL.
   Result<std::string> MakeKey(const std::vector<BoundExpr*>& keys, const EvalContext& eval) {
@@ -815,8 +879,7 @@ class HashJoinExecutor final : public Executor {
     for (const BoundExpr* expr : keys) {
       SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(expr, eval));
       if (value.IsNull()) return std::string{};
-      key += '\x02';
-      key += value.ToString();
+      AppendHashKey(value, &key);
     }
     return key;
   }
@@ -850,14 +913,13 @@ class HashJoinExecutor final : public Executor {
                       plan_->join_type == JoinType::kFull;
     if (!keep) return std::optional<Row>{};
 
-    // Rows whose key never matched, plus rows with a NULL key, which by
+    // Rows that never matched, plus rows with a NULL key, which by
     // definition matched nothing.
     while (bucket_iterator_ != build_.end()) {
-      const std::string& key = bucket_iterator_->first;
-      std::vector<Row>& rows = bucket_iterator_->second;
-      if (!matched_[key] && unmatched_position_ < rows.size()) {
-        Row out = PadLeft(rows[unmatched_position_++]);
-        return std::optional<Row>{std::move(out)};
+      const std::vector<Candidate>& candidates = bucket_iterator_->second;
+      while (unmatched_position_ < candidates.size()) {
+        const Candidate& candidate = candidates[unmatched_position_++];
+        if (!candidate.matched) return std::optional<Row>{PadLeft(candidate.row)};
       }
       ++bucket_iterator_;
       unmatched_position_ = 0;
@@ -884,14 +946,18 @@ class HashJoinExecutor final : public Executor {
   std::unique_ptr<Executor> right_;
   const LogicalJoin* plan_;
   ExecutionContext context_;
-  std::map<std::string, std::vector<Row>> build_;
-  std::map<std::string, bool> matched_;
+  struct Candidate {
+    Row row;
+    bool matched = false;
+  };
+  std::map<std::string, std::vector<Candidate>> build_;
+  bool check_condition_ = false;        // there is more to it than equal keys
   std::vector<Row> unmatched_right_;    // NULL keys: never match
   std::optional<Row> left_row_;
-  std::vector<Row>* bucket_ = nullptr;
+  std::vector<Candidate>* bucket_ = nullptr;
   size_t bucket_position_ = 0;
   bool left_matched_ = false;
-  std::map<std::string, std::vector<Row>>::iterator bucket_iterator_ = build_.end();
+  std::map<std::string, std::vector<Candidate>>::iterator bucket_iterator_ = build_.end();
   size_t unmatched_position_ = 0;
   size_t null_position_ = 0;
   std::vector<std::string> names_;
@@ -930,14 +996,15 @@ class AggregateExecutor final : public Executor {
       eval.schema = schema_;
       eval.parameters = context_.parameters;
       eval.row_values = row->values;
+      eval.string_arena = &row->computed_strings;
+      eval.subqueries = context_.subqueries;
+      eval.outer_values = context_.outer_values;
 
-      // The group key, rendered. Same technique as Distinct: obviously correct,
-      // and an encoded key is the faster version when it matters.
       std::string key;
       std::vector<Value> key_values;
       for (const BoundExpr* expr : plan_->group_keys) {
         SLATE_ASSIGN_OR_RETURN(Value value, ExpressionEvaluator::Evaluate(expr, eval));
-        key += value.IsNull() ? "\x01" : "\x02" + value.ToString();
+        AppendHashKey(value, &key);
         key_values.push_back(value);
       }
 
@@ -971,15 +1038,23 @@ class AggregateExecutor final : public Executor {
         if (value.IsNull()) continue;
 
         if (spec.distinct) {
-          const std::string rendered = value.ToString();
-          if (!accumulator.seen.insert(rendered).second) continue;
+          std::string seen;
+          AppendHashKey(value, &seen);
+          if (!accumulator.seen.insert(std::move(seen)).second) continue;
         }
 
         ++accumulator.count;
         if (spec.kind == AggregateKind::kSum || spec.kind == AggregateKind::kAvg) {
-          auto number = value.GetDouble();
-          if (!number.ok()) return number.status();
-          accumulator.sum += number.value();
+          SLATE_ASSIGN_OR_RETURN(const double number, value.GetDouble());
+          accumulator.sum += number;
+          // Kept exactly as well: a double cannot hold every BIGINT.
+          if (spec.kind == AggregateKind::kSum && spec.type == TypeId::kBigInt) {
+            SLATE_ASSIGN_OR_RETURN(const int64_t integer, value.GetBigInt());
+            if (__builtin_add_overflow(accumulator.integer_sum, integer,
+                                       &accumulator.integer_sum)) {
+              return Status::OutOfRange("SUM is out of range for BIGINT");
+            }
+          }
         } else if (spec.kind == AggregateKind::kMin || spec.kind == AggregateKind::kMax) {
           const bool take = !accumulator.has_extreme ||
                             ExpressionEvaluator::CompareValues(
@@ -1036,7 +1111,7 @@ class AggregateExecutor final : public Executor {
           row.values.push_back(accumulator.count == 0
                                    ? Value::Null(spec.type)
                                    : (spec.type == TypeId::kBigInt
-                                          ? Value::BigInt(static_cast<int64_t>(accumulator.sum))
+                                          ? Value::BigInt(accumulator.integer_sum)
                                           : Value::Double(accumulator.sum)));
           break;
         case AggregateKind::kAvg:
@@ -1066,6 +1141,7 @@ class AggregateExecutor final : public Executor {
   struct Accumulator {
     uint64_t count = 0;
     double sum = 0;
+    int64_t integer_sum = 0;
     Value extreme;
     std::string extreme_storage;
     bool has_extreme = false;
@@ -1099,13 +1175,8 @@ class DistinctExecutor final : public Executor {
       SLATE_ASSIGN_OR_RETURN(std::optional<Row> row, child_->Next());
       if (!row.has_value()) return std::optional<Row>{};
 
-      // Keyed on the rendered row. Adequate and obviously correct; a hash of
-      // the encoded values is the faster version and belongs with the hash
-      // aggregate in phase 11.
       std::string key;
-      for (const Value& value : row->values) {
-        key += value.IsNull() ? "\x01NULL" : "\x02" + value.ToString();
-      }
+      for (const Value& value : row->values) AppendHashKey(value, &key);
       if (seen_.insert(std::move(key)).second) return row;
     }
   }
@@ -1117,6 +1188,101 @@ class DistinctExecutor final : public Executor {
  private:
   std::unique_ptr<Executor> child_;
   std::set<std::string> seen_;
+};
+
+// --- Derived tables and set operations --------------------------------------
+
+class DerivedExecutor final : public Executor {
+ public:
+  DerivedExecutor(std::unique_ptr<Executor> child, std::vector<std::string> names)
+      : child_(std::move(child)), names_(std::move(names)) {}
+
+  Status Init() override { return child_->Init(); }
+
+  Result<std::optional<Row>> Next() override {
+    SLATE_ASSIGN_OR_RETURN(std::optional<Row> row, child_->Next());
+    if (row.has_value()) row->values.resize(names_.size());
+    return row;
+  }
+
+  const std::vector<std::string>& output_names() const override { return names_; }
+
+ private:
+  std::unique_ptr<Executor> child_;
+  std::vector<std::string> names_;
+};
+
+class SetOpExecutor final : public Executor {
+ public:
+  SetOpExecutor(std::unique_ptr<Executor> left, std::unique_ptr<Executor> right,
+                const LogicalSetOp* plan)
+      : left_(std::move(left)), right_(std::move(right)), plan_(plan) {}
+
+  Status Init() override {
+    SLATE_RETURN_IF_ERROR(left_->Init());
+    SLATE_RETURN_IF_ERROR(right_->Init());
+    if (plan_->op == SetOp::kUnion) return Status::Ok();
+    for (;;) {   // the other two have to know all of the right side first
+      SLATE_ASSIGN_OR_RETURN(std::optional<Row> row, NextFrom(right_.get()));
+      if (!row.has_value()) return Status::Ok();
+      other_.insert(KeyOf(*row));
+    }
+  }
+
+  Result<std::optional<Row>> Next() override {
+    for (;;) {
+      std::optional<Row> row;
+      if (!left_done_) {
+        SLATE_ASSIGN_OR_RETURN(row, NextFrom(left_.get()));
+        left_done_ = !row.has_value();
+      }
+      if (!row.has_value() && plan_->op == SetOp::kUnion) {
+        SLATE_ASSIGN_OR_RETURN(row, NextFrom(right_.get()));
+      }
+      if (!row.has_value() || plan_->all) return row;
+
+      std::string key = KeyOf(*row);
+      if (plan_->op != SetOp::kUnion &&
+          other_.contains(key) != (plan_->op == SetOp::kIntersect)) {
+        continue;
+      }
+      if (seen_.insert(std::move(key)).second) return row;
+    }
+  }
+
+  const std::vector<std::string>& output_names() const override { return plan_->names; }
+
+ private:
+  // The next row, without ORDER BY scratch columns and with the types the two
+  // sides have in common.
+  Result<std::optional<Row>> NextFrom(Executor* side) const {
+    SLATE_ASSIGN_OR_RETURN(std::optional<Row> row, side->Next());
+    if (!row.has_value()) return row;
+    row->values.resize(plan_->types.size());
+    for (size_t i = 0; i < row->values.size(); ++i) {
+      Value& value = row->values[i];
+      const TypeId type = plan_->types[i];
+      if (value.IsNull() || value.type() == type || type == TypeId::kInvalid ||
+          IsVariableLength(type)) {
+        continue;
+      }
+      SLATE_ASSIGN_OR_RETURN(value, CastValue(value, type));
+    }
+    return row;
+  }
+
+  static std::string KeyOf(const Row& row) {
+    std::string key;
+    for (const Value& value : row.values) AppendHashKey(value, &key);
+    return key;
+  }
+
+  std::unique_ptr<Executor> left_;
+  std::unique_ptr<Executor> right_;
+  const LogicalSetOp* plan_;
+  bool left_done_ = false;
+  std::unordered_set<std::string> other_;
+  std::unordered_set<std::string> seen_;
 };
 
 }  // namespace
@@ -1180,6 +1346,23 @@ Result<std::unique_ptr<Executor>> BuildRead(const LogicalOp* op, const Execution
       SLATE_ASSIGN_OR_RETURN(auto child, BuildRead(op->children[0].get(), context, schema, group_keys, chosen_join));
       return std::unique_ptr<Executor>{std::make_unique<DistinctExecutor>(std::move(child))};
     }
+    case LogicalOpType::kDerived: {
+      SLATE_ASSIGN_OR_RETURN(auto child, BuildRead(op->children[0].get(), context, schema, group_keys, chosen_join));
+      // A grouped query ends here; what reads it sees plain columns.
+      *schema = nullptr;
+      *group_keys = 0;
+      return std::unique_ptr<Executor>{std::make_unique<DerivedExecutor>(
+          std::move(child), static_cast<const LogicalDerived*>(op)->names)};
+    }
+    case LogicalOpType::kSetOp: {
+      SLATE_ASSIGN_OR_RETURN(auto left, BuildRead(op->children[0].get(), context, schema, group_keys, chosen_join));
+      *group_keys = 0;
+      SLATE_ASSIGN_OR_RETURN(auto right, BuildRead(op->children[1].get(), context, schema, group_keys, chosen_join));
+      *schema = nullptr;
+      *group_keys = 0;
+      return std::unique_ptr<Executor>{std::make_unique<SetOpExecutor>(
+          std::move(left), std::move(right), static_cast<const LogicalSetOp*>(op))};
+    }
     case LogicalOpType::kJoin: {
       const auto* join = static_cast<const LogicalJoin*>(op);
       SLATE_ASSIGN_OR_RETURN(auto left, BuildRead(op->children[0].get(), context, schema,
@@ -1233,27 +1416,43 @@ Result<std::unique_ptr<Executor>> BuildRead(const LogicalOp* op, const Execution
 // parser's SSO move, the scan's page-pin release, and now this). The pattern is
 // always the same: a borrowed view outliving the thing it borrows from. Anywhere
 // a Value borrows, the owner must be stable for as long as the Value lives.
-Result<Tuple> BuildInsertTuple(const Schema& schema, const std::vector<BoundExpr*>& values,
-                               const ExecutionContext& context,
-                               std::deque<std::string>* string_storage) {
+Result<std::vector<Value>> EvaluateInsertRow(const std::vector<BoundExpr*>& values,
+                                             const ExecutionContext& context,
+                                             std::deque<std::string>* string_storage) {
   EvalContext eval;
   eval.parameters = context.parameters;
+  eval.string_arena = string_storage;
+  eval.subqueries = context.subqueries;
+  eval.outer_values = context.outer_values;
 
   std::vector<Value> row;
   row.reserve(values.size());
   for (const BoundExpr* expr : values) {
-    SLATE_ASSIGN_OR_RETURN(Value value, ExpressionEvaluator::Evaluate(expr, eval));
-    if (!value.IsNull() && IsVariableLength(value.type())) {
-      // The Value borrows; the storage must outlive Tuple::Build, and a
-      // temporary would dangle -- which is exactly the bug Value::Varchar(&&)
-      // is deleted to prevent.
-      string_storage->emplace_back(value.AsString());
-      value = Value::Varchar(string_storage->back());
-    }
+    SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(expr, eval));
     row.push_back(value);
   }
-  return Tuple::Build(schema, row);
+  return row;
 }
+
+// Converts a row to its columns' types, in place. The tuple and every index are
+// then built from the same values: converting for one and not the other is how
+// they come to disagree.
+Status CoerceRow(const Schema& schema, std::vector<Value>* row) {
+  for (size_t i = 0; i < row->size(); ++i) {
+    const Column& column = schema.column(static_cast<column_id_t>(i));
+    auto converted = CastValue((*row)[i], column.type);
+    if (!converted.ok()) {
+      return Status{converted.status().code(),
+                    "column '" + column.name + "': " + std::string{converted.status().message()}};
+    }
+    (*row)[i] = converted.value();
+  }
+  return Status::Ok();
+}
+
+// Writes one row and its index entries.
+Status InsertRow(TableInfo* table, std::vector<Value>* values, const ExecutionContext& context,
+                 QueryResult* result);
 
 // Applies every index on `table` to a row that was just inserted or is about to
 // be deleted.
@@ -1264,10 +1463,18 @@ Result<Tuple> BuildInsertTuple(const Schema& schema, const std::vector<BoundExpr
 // existing rows and then never updated, so a row inserted afterwards was
 // invisible to any query that used the index.
 Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID& rid,
-                      const ExecutionContext& context, bool inserting) {
+                      const ExecutionContext& context, bool inserting,
+                      const std::vector<column_id_t>* changed = nullptr) {
   if (context.catalog == nullptr) return Status::Ok();
 
   for (IndexInfo* index : context.catalog->GetTableIndexes(table->oid)) {
+    // An UPDATE leaves alone any index none of whose columns it sets.
+    if (changed != nullptr &&
+        std::none_of(index->key_columns.begin(), index->key_columns.end(), [&](column_id_t c) {
+          return std::find(changed->begin(), changed->end(), c) != changed->end();
+        })) {
+      continue;
+    }
     std::vector<KeyColumn> key_columns;
     std::vector<Value> key_values;
     for (size_t i = 0; i < index->key_columns.size(); ++i) {
@@ -1283,14 +1490,10 @@ Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID
                            EncodeIndexEntry(key_schema, key_values, index->is_unique, rid));
 
     BPlusTree tree = BPlusTree::Open(context.pool, index->root_page_id, key_schema);
-    tree.set_log(context.pool_log, index->oid);
+    tree.set_log(context.pool_log);
     // In the transaction's own chain, so rollback and recovery reverse the entry
     // along with the row.
     if (context.txn != nullptr) tree.set_txn(&context.txn->context());
-    Catalog* catalog = context.catalog;
-    const index_oid_t oid = index->oid;
-    tree.set_root_changed_handler(
-        [catalog, oid](page_id_t root) { return catalog->UpdateIndexRoot(oid, root); });
 
     if (inserting) {
       const Status inserted = tree.Insert(key, rid);
@@ -1300,13 +1503,205 @@ Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID
       // were about to write.
       if (!inserted.ok() &&
           (index->is_unique || inserted.code() != StatusCode::kConstraintViolation)) {
-        return inserted;
+        if (inserted.code() != StatusCode::kConstraintViolation) return inserted;
+        std::string values;
+        for (const Value& value : key_values) {
+          if (!values.empty()) values += ", ";
+          values += value.ToString();
+        }
+        return Status{StatusCode::kConstraintViolation,
+                      "duplicate key (" + values + ") in unique index '" + index->name + "'"};
       }
     } else {
       // A missing entry on delete is tolerated: the row may predate the index.
       const Status removed = tree.Remove(key);
       if (!removed.ok() && removed.code() != StatusCode::kNotFound) return removed;
     }
+  }
+  return Status::Ok();
+}
+
+Status InsertRow(TableInfo* table, std::vector<Value>* values, const ExecutionContext& context,
+                 QueryResult* result) {
+  SLATE_RETURN_IF_ERROR(CoerceRow(table->schema, values));
+  SLATE_ASSIGN_OR_RETURN(Tuple tuple, Tuple::Build(table->schema, *values));
+  TxnContext* txn = context.txn != nullptr ? &context.txn->context() : nullptr;
+  SLATE_ASSIGN_OR_RETURN(const RID rid, table->heap->InsertTuple(tuple, txn));
+  SLATE_RETURN_IF_ERROR(ApplyToIndexes(table, *values, rid, context, /*inserting=*/true));
+  ++result->rows_affected;
+  table->AdjustRowEstimate(1);
+  return Status::Ok();
+}
+
+TxnContext* DdlTxn(const ExecutionContext& context) {
+  // Without somewhere to record it, nobody would reload the catalog after a
+  // rollback, so the change is made permanent instead.
+  return context.ddl != nullptr && context.txn != nullptr ? &context.txn->context() : nullptr;
+}
+
+// Creates an index over a table's existing rows and returns how many it holds.
+Result<uint64_t> BuildIndex(TableInfo* table, const std::string& name,
+                            const std::vector<column_id_t>& columns, bool unique, bool primary,
+                            const ExecutionContext& context) {
+  // The key schema comes from the indexed columns' types, so an index on
+  // (a, b) sorts by a then b -- which is what makes a composite index
+  // usable for a prefix of its columns.
+  std::vector<KeyColumn> key_columns;
+  // KeyColumn's ordinal indexes the KEY VALUE array, not the table's
+  // schema -- so it is the position within this index, not the column's
+  // position in the row. Passing the table ordinal made a composite index
+  // on (id, age) ask for key value 2 when only 2 were supplied.
+  for (size_t i = 0; i < columns.size(); ++i) {
+    key_columns.push_back(KeyColumn{static_cast<column_id_t>(i),
+                                    table->schema.column(columns[i]).type,
+                                    SortOrder::kAscending, NullOrder::kNullsFirst});
+  }
+  SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, KeySchema::Create(std::move(key_columns)));
+
+  // Before the build rather than after it: CreateIndex checks too, but only
+  // once the whole table has been read.
+  if (context.catalog->GetIndex(name) != nullptr) {
+    return Status::AlreadyExists("index '" + name + "' already exists");
+  }
+
+  // Logged, but outside the transaction: rolling back discards the whole tree
+  // rather than emptying it entry by entry.
+  SLATE_ASSIGN_OR_RETURN(BPlusTree tree,
+                         BPlusTree::Create(context.pool, key_schema, context.pool_log));
+  if (context.ddl != nullptr) {
+    context.ddl->created.push_back(StorageRef{tree.root_page_id(), /*is_index=*/true});
+  }
+
+  // Populate from the existing rows. An index created on a non-empty table
+  // that does not backfill is worse than no index: queries would silently
+  // miss every row that predates it.
+  //
+  // BUILT FIRST, REGISTERED LAST. The planner uses any index the catalog
+  // lists, so a partial one must never be listed.
+  uint64_t rows = 0;
+  SeqScanExecutor scan(table, context);
+  SLATE_RETURN_IF_ERROR(scan.Init());
+  for (;;) {
+    SLATE_ASSIGN_OR_RETURN(auto next, scan.NextWithRid());
+    if (!next.has_value()) break;
+    std::vector<Value> key_values;
+    for (const column_id_t column : columns) key_values.push_back(next->first.values[column]);
+    SLATE_ASSIGN_OR_RETURN(EncodedKey key,
+                           EncodeIndexEntry(key_schema, key_values, unique, next->second));
+    const Status inserted = tree.Insert(key, next->second);
+    if (!inserted.ok()) {
+      if (inserted.code() == StatusCode::kConstraintViolation) {
+        return Status{StatusCode::kConstraintViolation,
+                      "cannot create a UNIQUE index on '" + name +
+                          "': the existing rows contain duplicates"};
+      }
+      return inserted;
+    }
+    ++rows;
+  }
+  SLATE_RETURN_IF_ERROR(context.catalog
+                            ->CreateIndex(name, table->oid, tree.root_page_id(), columns, unique,
+                                          primary, DdlTxn(context))
+                            .status());
+  return rows;
+}
+
+// A column's DEFAULT as the catalog keeps it; nothing for DEFAULT NULL, which is
+// what having none already means.
+Result<std::optional<std::string>> DefaultText(const BoundExpr* expr, TypeId type) {
+  if (expr == nullptr) return std::optional<std::string>{};
+  std::deque<std::string> strings;
+  EvalContext eval;
+  eval.string_arena = &strings;
+  SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(expr, eval));
+  if (value.IsNull()) return std::optional<std::string>{};
+  SLATE_ASSIGN_OR_RETURN(const Value stored, CastValue(value, type));
+  return std::optional<std::string>{ValueText(stored)};
+}
+
+Status DropTable(const std::string& name, const ExecutionContext& context) {
+  if (context.ddl == nullptr) return context.catalog->DropTable(name);
+  const TableInfo* table = context.catalog->GetTable(name);
+  if (table == nullptr) return Status::NotFound("no such table: " + name);
+  std::vector<StorageRef> storage{StorageRef{table->first_page_id, /*is_index=*/false}};
+  for (const IndexInfo* index : context.catalog->GetTableIndexes(table->oid)) {
+    storage.push_back(StorageRef{index->root_page_id, /*is_index=*/true});
+  }
+  SLATE_RETURN_IF_ERROR(context.catalog->DropTable(name, DdlTxn(context)));
+  context.ddl->dropped.insert(context.ddl->dropped.end(), storage.begin(), storage.end());
+  return Status::Ok();
+}
+
+// Renames change the catalog only. A different set of columns means every stored
+// row changes shape, so the table is copied into a new one that takes its place;
+// the old storage is freed once the transaction commits, and until then rolling
+// back needs nothing but the old catalog rows.
+Status AlterTable(const LogicalAlterTable* alter, const ExecutionContext& context) {
+  Catalog* catalog = context.catalog;
+  TableInfo* old_table = alter->table;
+  // Before trying: a rename that fails halfway has to be undone as well.
+  if (context.ddl != nullptr) ++context.ddl->renames;
+  if (alter->action == AlterAction::kRenameTable) {
+    return catalog->RenameTable(old_table->oid, alter->new_name, DdlTxn(context));
+  }
+  if (alter->action == AlterAction::kRenameColumn) {
+    return catalog->RenameColumns(old_table->oid, alter->schema, DdlTxn(context));
+  }
+
+  std::vector<Column> columns(alter->schema.columns().begin(), alter->schema.columns().end());
+  const bool adding = alter->action == AlterAction::kAddColumn;
+  Value added;
+  if (adding) {
+    Column& column = columns.back();
+    SLATE_ASSIGN_OR_RETURN(column.default_text, DefaultText(alter->default_value, column.type));
+    if (column.default_text.has_value()) {
+      // Borrows from `columns`, which outlives the copying.
+      SLATE_ASSIGN_OR_RETURN(added, ParseValue(*column.default_text, column.type));
+    }
+  }
+  SLATE_ASSIGN_OR_RETURN(const Schema schema, Schema::Create(columns));
+
+  const std::string name = old_table->name;
+  std::string temporary = name + "~";
+  while (catalog->GetTable(temporary) != nullptr) temporary += '~';
+  SLATE_ASSIGN_OR_RETURN(TableInfo* table,
+                         catalog->CreateTable(temporary, schema, DdlTxn(context)));
+  if (context.ddl != nullptr) {
+    context.ddl->created.push_back(StorageRef{table->first_page_id, /*is_index=*/false});
+  }
+
+  QueryResult copied;
+  SeqScanExecutor scan(old_table, context);
+  SLATE_RETURN_IF_ERROR(scan.Init());
+  for (;;) {
+    SLATE_ASSIGN_OR_RETURN(auto row, scan.Next());
+    if (!row.has_value()) break;
+    if (adding) {
+      if (added.IsNull() && !columns.back().nullable) {
+        return Status{StatusCode::kConstraintViolation,
+                      "column '" + columns.back().name +
+                          "' is NOT NULL and the table has rows, so it needs a DEFAULT"};
+      }
+      row->values.push_back(added);
+    } else {
+      row->values.erase(row->values.begin() + alter->dropped);
+    }
+    SLATE_RETURN_IF_ERROR(InsertRow(table, &row->values, context, &copied));
+  }
+
+  std::vector<IndexInfo> indexes;
+  for (const IndexInfo* index : catalog->GetTableIndexes(old_table->oid)) {
+    indexes.push_back(*index);
+    if (adding) continue;
+    for (column_id_t& column : indexes.back().key_columns) {
+      if (column > alter->dropped) --column;   // the dropped one itself is in no index
+    }
+  }
+  SLATE_RETURN_IF_ERROR(DropTable(name, context));
+  SLATE_RETURN_IF_ERROR(catalog->RenameTable(table->oid, name, DdlTxn(context)));
+  for (const IndexInfo& index : indexes) {
+    SLATE_RETURN_IF_ERROR(BuildIndex(table, index.name, index.key_columns, index.is_unique,
+                                     index.is_primary, context).status());
   }
   return Status::Ok();
 }
@@ -1328,35 +1723,50 @@ Status CollectTargets(const LogicalOp* op, const ExecutionContext& context,
     predicate = static_cast<const LogicalFilter*>(cursor)->predicate;
     cursor = cursor->children[0].get();
   }
+  const auto keep = [&](Row row, RID rid, const Schema& schema) -> Status {
+    if (predicate != nullptr) {
+      EvalContext eval;
+      eval.schema = &schema;
+      eval.parameters = context.parameters;
+      eval.row_values = row.values;
+      eval.string_arena = &row.computed_strings;
+      eval.subqueries = context.subqueries;
+      eval.outer_values = context.outer_values;
+      SLATE_ASSIGN_OR_RETURN(const Trilean verdict,
+                             ExpressionEvaluator::EvaluatePredicate(predicate, eval));
+      if (!ExpressionEvaluator::Passes(verdict)) return Status::Ok();
+    }
+    out->emplace_back(rid, std::move(row));
+    return Status::Ok();
+  };
+
+  if (cursor->kind == LogicalOpType::kIndexScan) {
+    const auto* plan = static_cast<const LogicalIndexScan*>(cursor);
+    IndexScanExecutor scan(plan, context);
+    SLATE_RETURN_IF_ERROR(scan.Init());
+    for (;;) {
+      SLATE_ASSIGN_OR_RETURN(std::optional<Row> next, scan.Next());
+      if (!next.has_value()) return Status::Ok();
+      SLATE_RETURN_IF_ERROR(keep(std::move(*next), scan.current_rid(), plan->table->schema));
+    }
+  }
   if (cursor->kind != LogicalOpType::kGet) {
     return Status{StatusCode::kInternalError, "DML expects a scan, optionally filtered"};
   }
   const auto* get = static_cast<const LogicalGet*>(cursor);
-
   SeqScanExecutor scan(get->table, context);
   SLATE_RETURN_IF_ERROR(scan.Init());
   for (;;) {
     SLATE_ASSIGN_OR_RETURN(auto next, scan.NextWithRid());
-    if (!next.has_value()) break;
-    if (predicate != nullptr) {
-      EvalContext eval;
-      eval.schema = &get->table->schema;
-      eval.parameters = context.parameters;
-      eval.row_values = next->first.values;
-      SLATE_ASSIGN_OR_RETURN(const Trilean verdict,
-                             ExpressionEvaluator::EvaluatePredicate(predicate, eval));
-      if (!ExpressionEvaluator::Passes(verdict)) continue;
-    }
-    out->emplace_back(next->second, std::move(next->first));
+    if (!next.has_value()) return Status::Ok();
+    SLATE_RETURN_IF_ERROR(keep(std::move(next->first), next->second, get->table->schema));
   }
-  return Status::Ok();
 }
 
 Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult* result) {
   switch (op->kind) {
     case LogicalOpType::kInsert: {
       const auto* insert = static_cast<const LogicalInsert*>(op);
-      TxnContext* txn = context.txn != nullptr ? &context.txn->context() : nullptr;
 
       if (insert->from_select()) {
         // The source is MATERIALISED before any row is written.
@@ -1383,44 +1793,26 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
         const auto column_count = static_cast<column_id_t>(schema.column_count());
         for (const Row& row : source_rows) {
           // Build a full-width row: the SELECT supplies the target columns in
-          // order, and anything unmentioned becomes NULL.
-          std::vector<Value> values(column_count, Value{});
+          // order, and anything unmentioned gets its DEFAULT.
+          std::vector<Value> values = insert->defaults;
+          values.resize(column_count);
           for (size_t i = 0; i < insert->target_columns.size() && i < row.values.size(); ++i) {
             values[insert->target_columns[i]] = row.values[i];
           }
-          for (column_id_t i = 0; i < column_count; ++i) {
-            if (values[i].IsNull() && !schema.column(i).nullable) {
-              return Status{StatusCode::kConstraintViolation,
-                            "column '" + schema.column(i).name + "' is NOT NULL"};
-            }
-          }
-          SLATE_ASSIGN_OR_RETURN(Tuple tuple, Tuple::Build(schema, values));
-          SLATE_ASSIGN_OR_RETURN(const RID rid,
-                                 insert->table->heap->InsertTuple(tuple, txn));
-          SLATE_RETURN_IF_ERROR(
-              ApplyToIndexes(insert->table, values, rid, context, /*inserting=*/true));
-          ++result->rows_affected;
+          SLATE_RETURN_IF_ERROR(InsertRow(insert->table, &values, context, result));
         }
         return Status::Ok();
       }
 
+      // Every row is computed before any is written, or a subquery on this table
+      // in the second row would see the first.
+      std::deque<std::string> storage;
+      std::vector<std::vector<Value>> rows;
       for (const std::vector<BoundExpr*>& values : insert->rows) {
-        std::deque<std::string> storage;
-        SLATE_ASSIGN_OR_RETURN(
-            Tuple tuple, BuildInsertTuple(insert->table->schema, values, context, &storage));
-        SLATE_ASSIGN_OR_RETURN(const RID rid, insert->table->heap->InsertTuple(tuple, txn));
-
-        // Index maintenance, in the same statement as the row itself.
-        std::vector<Value> row_values;
-        EvalContext eval;
-        eval.parameters = context.parameters;
-        for (const BoundExpr* expr : values) {
-          SLATE_ASSIGN_OR_RETURN(Value value, ExpressionEvaluator::Evaluate(expr, eval));
-          row_values.push_back(value);
-        }
-        SLATE_RETURN_IF_ERROR(
-            ApplyToIndexes(insert->table, row_values, rid, context, /*inserting=*/true));
-        ++result->rows_affected;
+        SLATE_ASSIGN_OR_RETURN(rows.emplace_back(), EvaluateInsertRow(values, context, &storage));
+      }
+      for (std::vector<Value>& row : rows) {
+        SLATE_RETURN_IF_ERROR(InsertRow(insert->table, &row, context, result));
       }
       return Status::Ok();
     }
@@ -1438,32 +1830,43 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
       std::vector<std::pair<RID, Row>> targets;
       SLATE_RETURN_IF_ERROR(CollectTargets(op->children[0].get(), context, &targets));
 
+      // Every new row is computed before any is written, and every old index
+      // entry removed before any new one is added. Row by row, `SET id = id + 1`
+      // on a unique column would collide with the neighbour not yet moved.
+      struct Change {
+        std::vector<Value> values;
+        std::deque<std::string> strings;   // stable addresses; see EvaluateInsertRow
+        std::optional<Tuple> tuple;
+      };
+      std::deque<Change> changes;
       for (const auto& [rid, row] : targets) {
         EvalContext eval;
         eval.schema = schema;
         eval.parameters = context.parameters;
         eval.row_values = row.values;
 
-        std::vector<Value> updated = row.values;
-        std::deque<std::string> storage;   // stable addresses; see BuildInsertTuple
+        Change& change = changes.emplace_back();
+        change.values = row.values;
+        eval.string_arena = &change.strings;
+        eval.subqueries = context.subqueries;
+        eval.outer_values = context.outer_values;
         for (size_t i = 0; i < update->columns.size(); ++i) {
           SLATE_ASSIGN_OR_RETURN(Value value,
                                  ExpressionEvaluator::Evaluate(update->values[i], eval));
-          if (!value.IsNull() && IsVariableLength(value.type())) {
-            storage.emplace_back(value.AsString());
-            value = Value::Varchar(storage.back());
-          }
-          updated[update->columns[i]] = value;
+          change.values[update->columns[i]] = value;
         }
-        SLATE_ASSIGN_OR_RETURN(Tuple tuple, Tuple::Build(*schema, updated));
-        // Remove the OLD key before writing, add the new one after: an update
-        // that changes an indexed column moves the entry, and doing it in the
-        // other order would delete the entry just inserted.
-        SLATE_RETURN_IF_ERROR(
-            ApplyToIndexes(update->table, row.values, rid, context, /*inserting=*/false));
-        SLATE_RETURN_IF_ERROR(update->table->heap->UpdateTuple(rid, tuple, txn));
-        SLATE_RETURN_IF_ERROR(
-            ApplyToIndexes(update->table, updated, rid, context, /*inserting=*/true));
+        SLATE_RETURN_IF_ERROR(CoerceRow(*schema, &change.values));
+        SLATE_ASSIGN_OR_RETURN(change.tuple, Tuple::Build(*schema, change.values));
+      }
+      for (const auto& [rid, row] : targets) {
+        SLATE_RETURN_IF_ERROR(ApplyToIndexes(update->table, row.values, rid, context,
+                                             /*inserting=*/false, &update->columns));
+      }
+      for (size_t i = 0; i < targets.size(); ++i) {
+        const RID rid = targets[i].first;
+        SLATE_RETURN_IF_ERROR(update->table->heap->UpdateTuple(rid, *changes[i].tuple, txn));
+        SLATE_RETURN_IF_ERROR(ApplyToIndexes(update->table, changes[i].values, rid, context,
+                                             /*inserting=*/true, &update->columns));
         ++result->rows_affected;
       }
       return Status::Ok();
@@ -1482,88 +1885,59 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
             ApplyToIndexes(remove->table, row.values, rid, context, /*inserting=*/false));
         SLATE_RETURN_IF_ERROR(remove->table->heap->DeleteTuple(rid, txn));
         ++result->rows_affected;
+        remove->table->AdjustRowEstimate(-1);
       }
       return Status::Ok();
     }
 
     case LogicalOpType::kCreateTable: {
       const auto* create = static_cast<const LogicalCreateTable*>(op);
-      return context.catalog->CreateTable(create->table, create->schema).status();
+      if (create->already_exists) return Status::Ok();
+      std::vector<Column> columns(create->schema.columns().begin(),
+                                  create->schema.columns().end());
+      for (size_t i = 0; i < columns.size(); ++i) {
+        SLATE_ASSIGN_OR_RETURN(columns[i].default_text,
+                               DefaultText(create->defaults[i], columns[i].type));
+      }
+      SLATE_ASSIGN_OR_RETURN(const Schema schema, Schema::Create(std::move(columns)));
+      SLATE_ASSIGN_OR_RETURN(TableInfo* table,
+                             context.catalog->CreateTable(create->table, schema, DdlTxn(context)));
+      if (context.ddl != nullptr) {
+        context.ddl->created.push_back(StorageRef{table->first_page_id, /*is_index=*/false});
+      }
+      for (const LogicalCreateTable::Key& key : create->keys) {
+        SLATE_RETURN_IF_ERROR(BuildIndex(table, key.index, key.columns, /*unique=*/true,
+                                         key.primary, context).status());
+      }
+      return Status::Ok();
     }
-    case LogicalOpType::kDropTable:
-      return context.catalog->DropTable(static_cast<const LogicalDropTable*>(op)->table);
+
+    case LogicalOpType::kDropTable: {
+      const std::string& name = static_cast<const LogicalDropTable*>(op)->table;
+      return name.empty() ? Status::Ok() : DropTable(name, context);
+    }
+
+    case LogicalOpType::kAlterTable:
+      return AlterTable(static_cast<const LogicalAlterTable*>(op), context);
+
+    case LogicalOpType::kDropIndex: {
+      const std::string& name = static_cast<const LogicalDropIndex*>(op)->index;
+      if (name.empty()) return Status::Ok();
+      const IndexInfo* index = context.catalog->GetIndex(name);
+      if (index == nullptr) return Status::NotFound("no such index: " + name);
+      const StorageRef storage{index->root_page_id, /*is_index=*/true};
+      SLATE_RETURN_IF_ERROR(context.catalog->DropIndex(name, DdlTxn(context)));
+      if (context.ddl != nullptr) context.ddl->dropped.push_back(storage);
+      return Status::Ok();
+    }
 
     case LogicalOpType::kCreateIndex: {
       const auto* create = static_cast<const LogicalCreateIndex*>(op);
-
-      // The key schema comes from the indexed columns' types, so an index on
-      // (a, b) sorts by a then b -- which is what makes a composite index
-      // usable for a prefix of its columns.
-      std::vector<KeyColumn> key_columns;
-      // KeyColumn's ordinal indexes the KEY VALUE array, not the table's
-      // schema -- so it is the position within this index, not the column's
-      // position in the row. Passing the table ordinal made a composite index
-      // on (id, age) ask for key value 2 when only 2 were supplied.
-      for (size_t i = 0; i < create->columns.size(); ++i) {
-        const Column& definition = create->table->schema.column(create->columns[i]);
-        key_columns.push_back(KeyColumn{static_cast<column_id_t>(i), definition.type,
-                                        SortOrder::kAscending, NullOrder::kNullsFirst});
-      }
-      SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, KeySchema::Create(std::move(key_columns)));
-
-      // An index is not rolled back with the transaction that creates it. Built
-      // from rows this transaction has changed but not committed, it would keep
-      // describing them after a ROLLBACK put the old ones back.
-      if (context.txn != nullptr && context.txn->has_changes()) {
-        return Status::InvalidArgument(
-            "CREATE INDEX cannot follow other changes in the same transaction; COMMIT first");
-      }
-
-      // Before the build rather than after it: CreateIndex checks too, but only
-      // once the whole table has been read.
-      if (context.catalog->GetIndex(create->index) != nullptr) {
-        return Status::AlreadyExists("index '" + create->index + "' already exists");
-      }
-
-      SLATE_ASSIGN_OR_RETURN(BPlusTree tree,
-                             BPlusTree::Create(context.pool, key_schema, context.pool_log));
-
-      // Populate from the existing rows. An index created on a non-empty table
-      // that does not backfill is worse than no index: queries would silently
-      // miss every row that predates it.
-      //
-      // BUILT FIRST, REGISTERED LAST. The planner uses any index the catalog
-      // lists, so registering before the backfill meant that a duplicate -- or a
-      // crash -- partway through left a partial index answering queries. Failing
-      // here instead leaks the unreferenced pages, which is waste rather than
-      // wrong answers.
-      SeqScanExecutor scan(create->table, context);
-      SLATE_RETURN_IF_ERROR(scan.Init());
-      for (;;) {
-        SLATE_ASSIGN_OR_RETURN(auto next, scan.NextWithRid());
-        if (!next.has_value()) break;
-        std::vector<Value> key_values;
-        for (const column_id_t column : create->columns) {
-          key_values.push_back(next->first.values[column]);
-        }
-        SLATE_ASSIGN_OR_RETURN(EncodedKey key, EncodeIndexEntry(key_schema, key_values,
-                                                                create->unique, next->second));
-        const Status inserted = tree.Insert(key, next->second);
-        if (!inserted.ok()) {
-          if (inserted.code() == StatusCode::kConstraintViolation) {
-            return Status{StatusCode::kConstraintViolation,
-                          "cannot create a UNIQUE index on '" + create->index +
-                              "': the existing rows contain duplicates"};
-          }
-          return inserted;
-        }
-        ++result->rows_affected;
-      }
-      // The root is read only now: it moves whenever the backfill splits it.
-      return context.catalog
-          ->CreateIndex(create->index, create->table->oid, tree.root_page_id(), create->columns,
-                        create->unique)
-          .status();
+      if (create->already_exists) return Status::Ok();
+      SLATE_ASSIGN_OR_RETURN(result->rows_affected,
+                             BuildIndex(create->table, create->index, create->columns,
+                                        create->unique, /*primary=*/false, context));
+      return Status::Ok();
     }
 
     case LogicalOpType::kTransaction:
@@ -1595,32 +1969,91 @@ std::string QueryResult::ToString() const {
   return out;
 }
 
-// Runs one subquery plan to completion and reduces it to a single column.
-Result<SubqueryResult> MaterializeSubquery(const LogicalOp* plan,
-                                           const ExecutionContext& context) {
-  SLATE_ASSIGN_OR_RETURN(QueryResult rows, Execute(plan, context, {}));
+namespace {
 
-  SubqueryResult result;
-  result.has_rows = !rows.rows.empty();
-  result.storage.reserve(rows.rows.size());
-  for (const Row& row : rows.rows) {
-    if (row.values.empty()) continue;
-    const Value& value = row.values.front();
-    if (value.IsNull()) {
-      result.has_null = true;
-      result.values.push_back(Value{});
-      continue;
+// Runs subqueries as the evaluator meets them and keeps what they return, by the
+// outer values they were given. One that reads none has a single entry.
+class SubqueryRunner final : public SubquerySource {
+ public:
+  explicit SubqueryRunner(const ExecutionContext& context) : context_(context) {}
+
+  Result<const SubqueryResult*> Get(const BoundSubquery* subquery,
+                                    const EvalContext& row) override {
+    std::vector<Value> outer_values;
+    std::string key;
+    for (const BoundExpr* expr : subquery->outer_values) {
+      SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(expr, row));
+      AppendHashKey(value, &key);
+      outer_values.push_back(value);
     }
-    if (IsVariableLength(value.type())) {
-      // Copied: the Row that owns this string is destroyed with `rows`.
-      result.storage.emplace_back(value.AsString());
-      result.values.push_back(Value::Varchar(result.storage.back()));
-    } else {
-      result.values.push_back(value);
-    }
+    Known& known = results_[subquery];
+    if (auto it = known.results.find(key); it != known.results.end()) return &it->second;
+    if (known.kept >= kMaxKept) known = Known{};
+
+    ExecutionContext inner = context_;
+    inner.subqueries = this;
+    inner.outer_values = outer_values;
+    SLATE_ASSIGN_OR_RETURN(SubqueryResult result, Run(subquery, inner));
+    known.kept += 1 + result.values.size() + result.keys.size();
+    return &known.results.emplace(std::move(key), std::move(result)).first->second;
   }
-  return result;
-}
+
+ private:
+  // Results and the rows in them, per subquery. Past it they are worked out anew.
+  static constexpr size_t kMaxKept = 1'000'000;
+  struct Known {
+    std::unordered_map<std::string, SubqueryResult> results;
+    size_t kept = 0;
+  };
+
+  static Result<SubqueryResult> Run(const BoundSubquery* subquery,
+                                    const ExecutionContext& context) {
+    const Schema* schema = nullptr;
+    size_t group_keys = 0;
+    SLATE_ASSIGN_OR_RETURN(std::unique_ptr<Executor> root,
+                           BuildRead(subquery->plan, context, &schema, &group_keys));
+    SLATE_RETURN_IF_ERROR(root->Init());
+
+    SubqueryResult result;
+    std::vector<Row> rows;
+    for (;;) {
+      SLATE_ASSIGN_OR_RETURN(std::optional<Row> row, root->Next());
+      if (!row.has_value()) break;
+      result.has_rows = true;
+      if (subquery->subquery_kind == SubqueryKind::kExists) return result;   // enough
+      rows.push_back(std::move(*row));
+      if (subquery->subquery_kind == SubqueryKind::kScalar && rows.size() > 1) {
+        return Status::InvalidArgument("a subquery used as a value returned more than one row");
+      }
+    }
+
+    result.storage.reserve(rows.size());
+    for (const Row& row : rows) {
+      const Value& value = row.values.front();
+      if (value.IsNull()) result.has_null = true;
+      if (subquery->subquery_kind == SubqueryKind::kIn) {
+        if (value.IsNull()) continue;
+        std::string key;
+        AppendHashKey(value, &key);
+        result.keys.insert(std::move(key));
+      } else if (!value.IsNull() && IsVariableLength(value.type())) {
+        // Copied: the Row that owns this string is about to go.
+        result.storage.emplace_back(value.AsString());
+        result.values.push_back(Value::Varchar(result.storage.back()));
+      } else {
+        result.values.push_back(value);
+      }
+    }
+    return result;
+  }
+
+  ExecutionContext context_;
+  // Nodes, not elements: a subquery inside a subquery adds entries while an outer
+  // one is still being worked out.
+  std::map<const BoundSubquery*, Known> results_;
+};
+
+}  // namespace
 
 Result<QueryResult> Execute(const LogicalOp* plan, const ExecutionContext& context,
                             const std::vector<std::string>& output_names) {
@@ -1634,6 +2067,8 @@ Result<QueryResult> Execute(const LogicalOp* plan, const ExecutionContext& conte
     case LogicalOpType::kCreateTable:
     case LogicalOpType::kDropTable:
     case LogicalOpType::kCreateIndex:
+    case LogicalOpType::kDropIndex:
+    case LogicalOpType::kAlterTable:
     case LogicalOpType::kTransaction:
       SLATE_RETURN_IF_ERROR(RunDml(plan, context, &result));
       return result;
@@ -1664,24 +2099,18 @@ Result<QueryResult> Execute(const LogicalOp* plan, const ExecutionContext& conte
 
 Result<QueryResult> ExecuteStatement(const BoundStatement& bound,
                                      const ExecutionContext& context) {
-  if (bound.subquery_plans.empty()) {
-    return Execute(bound.plan.get(), context, bound.output_names);
+  if (bound.explain) {   // describe it; above all, do not run it
+    QueryResult result;
+    result.has_result_set = true;
+    result.column_names = {"plan"};
+    Row row;
+    row.values.push_back(row.Own(ToSExpression(bound.plan.get())));
+    result.rows.push_back(std::move(row));
+    return result;
   }
-
-  // Evaluate every subquery first, then run the outer plan with the results in
-  // hand. `storage` must outlive the map because SubqueryResult's strings are
-  // borrowed by the Values beside them -- the same ownership rule as everywhere
-  // else a Value borrows.
-  std::map<const void*, SubqueryResult> results;
-  for (const std::unique_ptr<LogicalOp>& subplan : bound.subquery_plans) {
-    ExecutionContext inner = context;
-    inner.subquery_results = nullptr;   // no nesting yet
-    SLATE_ASSIGN_OR_RETURN(SubqueryResult result, MaterializeSubquery(subplan.get(), inner));
-    results.emplace(static_cast<const void*>(subplan.get()), std::move(result));
-  }
-
+  SubqueryRunner runner(context);
   ExecutionContext outer = context;
-  outer.subquery_results = &results;
+  outer.subqueries = &runner;
   return Execute(bound.plan.get(), outer, bound.output_names);
 }
 

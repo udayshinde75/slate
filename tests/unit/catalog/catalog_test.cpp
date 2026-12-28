@@ -437,26 +437,6 @@ TEST_F(CatalogTest, IndexMetadataSurvivesReopen) {
   EXPECT_EQ(recovered->key_columns[0], 0u);
 }
 
-TEST_F(CatalogTest, UpdatedRootSurvivesReopen) {
-  ASSERT_TRUE(catalog_->CreateTable("t", TwoColumns()).ok());
-  const table_oid_t table = catalog_->GetTable("t")->oid;
-  auto index = catalog_->CreateIndex("idx", table, /*root_page_id=*/10, {0});
-  ASSERT_TRUE(index.ok());
-  const index_oid_t oid = index.value()->oid;
-
-  // Several root splits in a row.
-  for (page_id_t root : {page_id_t{20}, page_id_t{35}, page_id_t{77}}) {
-    ASSERT_TRUE(catalog_->UpdateIndexRoot(oid, root).ok());
-    EXPECT_EQ(catalog_->GetIndex("idx")->root_page_id, root);
-  }
-
-  ASSERT_TRUE(Reopen()) << last_error_.ToString();
-  IndexInfo* recovered = catalog_->GetIndex("idx");
-  ASSERT_NE(recovered, nullptr);
-  EXPECT_EQ(recovered->root_page_id, 77u)
-      << "reopened at a stale root; lookups would see only part of the index";
-}
-
 TEST_F(CatalogTest, MultipleIndexesPerTableAreTracked) {
   ASSERT_TRUE(catalog_->CreateTable("t", TwoColumns()).ok());
   const table_oid_t table = catalog_->GetTable("t")->oid;

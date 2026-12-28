@@ -327,7 +327,7 @@ TEST_F(ExecutorTest, SumAvgMinMaxIgnoreNulls) {
   EXPECT_EQ(Rows("SELECT SUM(age) FROM users"), "115");
   EXPECT_EQ(Rows("SELECT MIN(age), MAX(age) FROM users"), "25|35");
   // 115/4, not 115/5: the NULL row is excluded from the denominator too.
-  EXPECT_EQ(Rows("SELECT AVG(age) FROM users"), "28.750000");
+  EXPECT_EQ(Rows("SELECT AVG(age) FROM users"), "28.75");
 }
 
 TEST_F(ExecutorTest, AggregatesOverNoRowsAreNullExceptCount) {
@@ -988,9 +988,9 @@ TEST_F(ExecutorTest, LikeHandlesPathologicalPatterns) {
 }
 
 // ===========================================================================
-// Subqueries. Uncorrelated, so each is evaluated ONCE and its result reused for
-// every outer row -- running them per row would give the same answer at N times
-// the cost.
+// Subqueries. One that does not read the outer row is evaluated ONCE and its
+// result reused -- running it per row would give the same answer at N times the
+// cost.
 // ===========================================================================
 TEST_F(ExecutorTest, InSubquery) {
   EXPECT_EQ(Rows("SELECT name FROM users WHERE id IN (SELECT uid FROM orders) ORDER BY id"),
@@ -1063,14 +1063,17 @@ TEST_F(ExecutorTest, SubqueryCardinalityIsChecked) {
   EXPECT_EQ(two_columns.status().code(), StatusCode::kBindError);
 }
 
-// The inner query's names resolve against its OWN from clause. A reference to
-// an outer column is a correlated subquery, which is not supported -- and must
-// fail cleanly rather than silently resolving to something wrong.
-TEST_F(ExecutorTest, CorrelatedSubqueriesAreRejectedNotMisresolved) {
-  auto correlated = Run("SELECT name FROM users WHERE id IN "
-                        "(SELECT uid FROM orders WHERE orders.amt = users.age)");
-  EXPECT_FALSE(correlated.ok()) << "a correlated subquery must be an error, not a wrong answer";
-  EXPECT_EQ(correlated.status().code(), StatusCode::kBindError);
+// The inner query's names resolve against its OWN from clause first, and only
+// then against the query around it.
+TEST_F(ExecutorTest, CorrelatedSubqueriesReadTheOuterRow) {
+  EXPECT_EQ(Rows("SELECT name FROM users WHERE EXISTS "
+                 "(SELECT 1 FROM orders WHERE uid = users.id AND amt > 100)"),
+            "alice");
+  EXPECT_EQ(Rows("SELECT name FROM users u WHERE id = "
+                 "(SELECT MAX(id) FROM users WHERE id = u.id AND id < 3) ORDER BY id"),
+            "alice;bob");
+  auto missing = Run("SELECT name FROM users WHERE id IN (SELECT uid FROM orders WHERE nope = 1)");
+  EXPECT_EQ(missing.status().code(), StatusCode::kBindError);
 }
 
 TEST_F(ExecutorTest, SubqueriesComposeWithOtherClauses) {

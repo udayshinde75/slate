@@ -49,6 +49,8 @@ slate_add_test(index_crash_test  recovery/index_crash_test.cpp)
 target_link_libraries(index_crash_test PRIVATE slate)   # drives SQL through the facade
 slate_add_test(rollback_test     unit/api/rollback_test.cpp)
 target_link_libraries(rollback_test PRIVATE slate)
+slate_add_test(sql_correctness_test unit/api/sql_correctness_test.cpp)
+target_link_libraries(sql_correctness_test PRIVATE slate)
 slate_add_test(btree_concurrency_test stress/btree_concurrency_test.cpp)
 slate_add_test(lexer_test        unit/parser/lexer_test.cpp)
 slate_add_test(parser_test       unit/parser/parser_test.cpp)

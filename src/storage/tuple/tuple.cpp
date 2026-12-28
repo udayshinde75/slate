@@ -1,5 +1,6 @@
 #include "tuple.h"
 
+#include "../../common/utf8.h"
 #include "../../common/macros.h"
 
 #include <cstring>
@@ -75,7 +76,7 @@ Result<Tuple> Tuple::Build(const Schema& schema, std::span<const Value> values) 
     if (IsVariableLength(col.type)) {
       auto s = v.GetString();
       if (!s.ok()) return std::move(s).status();
-      if (col.max_length > 0 && s.value().size() > col.max_length) {
+      if (col.max_length > 0 && Utf8Count(s.value()) > col.max_length) {
         return Status{StatusCode::kConstraintViolation,
                       "value of length " + std::to_string(s.value().size()) +
                           " exceeds " + col.name + " VARCHAR(" +

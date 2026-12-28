@@ -1,0 +1,8 @@
+# TSan reports a possible deadlock when two locks are ever taken in both orders.
+# An index split or merge latches several pages, in an order that depends on the
+# split. That is safe for a reason TSan does not consider: a tree's structure
+# latch lets only one of them run at a time, and everything else that touches the
+# tree holds one page latch at most. See StructureChange in b_plus_tree.cpp.
+#
+# Only this one report is silenced. Data races inside it are still reported.
+deadlock:slate::BPlusTree::StructureChange::

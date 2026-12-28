@@ -14,6 +14,9 @@ Transaction* TransactionManager::Begin(IsolationLevel isolation) {
   Transaction* raw = txn.get();
   raw->context().txn_id = id;
 
+  // Covers BEGIN too, so that RunIfIdle never sees a transaction that has written
+  // to the log but is not in the table.
+  std::lock_guard lock(latch_);
   if (log_ != nullptr) {
     LogRecord begin = LogRecord::Begin(id);
     if (auto lsn = log_->Append(begin); lsn.ok()) {
@@ -21,10 +24,7 @@ Transaction* TransactionManager::Begin(IsolationLevel isolation) {
       raw->set_begin_lsn(lsn.value());
     }
   }
-  {
-    std::lock_guard lock(latch_);
-    active_[id] = std::move(txn);
-  }
+  active_[id] = std::move(txn);
   started_.fetch_add(1, std::memory_order_relaxed);
   return raw;
 }
@@ -37,7 +37,9 @@ Status TransactionManager::Commit(Transaction* txn) {
                       AbortReasonName(txn->abort_reason()) + ") and cannot commit"};
   }
 
-  if (log_ != nullptr) {
+  // Nothing was written, so there is nothing to make durable. A read would
+  // otherwise wait for the disk.
+  if (log_ != nullptr && txn->has_changes()) {
     LogRecord commit = LogRecord::Commit(txn->id(), txn->context().prev_lsn);
     SLATE_ASSIGN_OR_RETURN(const lsn_t lsn, log_->Append(commit));
     txn->context().prev_lsn = lsn;
@@ -128,7 +130,11 @@ Status TransactionManager::RollbackChain(Transaction* txn, lsn_t stop) {
   lsn_t cursor = txn->context().prev_lsn;
   while (cursor != kInvalidLsn && cursor != stop) {
     auto found = by_lsn.find(cursor);
-    if (found == by_lsn.end()) break;
+    if (found == by_lsn.end()) {
+      return Status::Corruption("the log is missing record " + std::to_string(cursor) +
+                                ", needed to roll back transaction " +
+                                std::to_string(txn->id()));
+    }
     const LogRecord& record = *found->second;
 
     // A CLR is never undone; jump to where the earlier attempt left off.
@@ -159,10 +165,8 @@ Status TransactionManager::RollbackChain(Transaction* txn, lsn_t stop) {
     }
 
     auto guard = pool_->FetchPageWrite(record.rid.page_id, AccessType::kLookup);
-    if (!guard.ok()) {
-      cursor = record.prev_lsn;
-      continue;
-    }
+    // Unlike recovery, nothing can have freed this page: that waits for commit.
+    if (!guard.ok()) return std::move(guard).status();
     auto bytes = guard.value().mutable_data();
     SLATE_ASSIGN_OR_RETURN(LogRecord clr,
                            UndoHeapRecord(record, txn->context().prev_lsn, bytes));
@@ -178,6 +182,11 @@ Status TransactionManager::RollbackChain(Transaction* txn, lsn_t stop) {
     cursor = record.prev_lsn;
   }
   return Status::Ok();
+}
+
+Status TransactionManager::RunIfIdle(const std::function<Status()>& work) {
+  std::lock_guard lock(latch_);
+  return active_.empty() ? work() : Status::Ok();
 }
 
 Status TransactionManager::RollbackTo(Transaction* txn, lsn_t savepoint) {

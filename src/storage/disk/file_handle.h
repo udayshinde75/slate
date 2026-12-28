@@ -71,6 +71,10 @@ class FileHandle {
 
   Status Sync(SyncMode mode);
 
+  // Claims the file for this handle until it is closed, however the process ends.
+  // False if another handle has it, here or in another process.
+  Result<bool> TryLock();
+
   // Reserve space without writing it. Reduces filesystem fragmentation and
   // makes ENOSPC surface at allocation time rather than mid-write.
   Status Preallocate(uint64_t size);

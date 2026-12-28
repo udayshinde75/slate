@@ -23,7 +23,7 @@
 namespace slate {
 
 inline constexpr std::string_view kMagic = "SLATE_DB_FMT";
-inline constexpr uint32_t kFormatVersion = 1;
+inline constexpr uint32_t kFormatVersion = 2;
 
 enum class ChecksumAlgo : uint32_t { kNone = 0, kCrc32c = 1 };
 
@@ -46,7 +46,7 @@ struct DatabaseHeader {
   page_id_t fsm_root_page_id     = kInvalidPageId;  // phase 3
   page_id_t first_free_page_id   = kInvalidPageId;  // head of the free list
   page_id_t page_count           = 0;               // high-water mark
-  lsn_t     last_checkpoint_lsn  = kInvalidLsn;     // phase 6
+  lsn_t     last_checkpoint_lsn  = kInvalidLsn;     // where the log stood; see Engine::Open
   txn_id_t  next_txn_id          = 1;               // phase 8
 
   [[nodiscard]] bool clean_shutdown() const noexcept {

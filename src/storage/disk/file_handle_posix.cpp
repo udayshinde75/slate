@@ -30,6 +30,7 @@
 #include "fault_injection.h"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -78,7 +79,7 @@ FileHandle& FileHandle::operator=(FileHandle&& other) noexcept {
 bool FileHandle::IsOpen() const noexcept { return fd_ >= 0; }
 
 Result<FileHandle> FileHandle::Open(const std::filesystem::path& path, OpenFlags flags) {
-  int oflags = 0;
+  int oflags = O_CLOEXEC;   // a program this one starts must not hold on to it
   const bool r = HasFlag(flags, OpenFlags::kRead);
   const bool w = HasFlag(flags, OpenFlags::kWrite);
   if (r && w)  oflags |= O_RDWR;
@@ -99,6 +100,15 @@ Result<FileHandle> FileHandle::Open(const std::filesystem::path& path, OpenFlags
   h.fd_ = fd;
   h.path_ = path;
   return h;
+}
+
+Result<bool> FileHandle::TryLock() {
+  SLATE_CHECK(fd_ >= 0, "TryLock on a closed file");
+  while (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+    if (errno == EWOULDBLOCK) return false;
+    if (errno != EINTR) return ErrnoStatus("flock " + path_.string(), errno);
+  }
+  return true;
 }
 
 Status FileHandle::ReadAt(uint64_t offset, std::span<std::byte> dst) const {

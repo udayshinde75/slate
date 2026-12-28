@@ -103,7 +103,7 @@ TEST(Parser, CaseExpressions) {
 
 TEST(Parser, LiteralsAndParameters) {
   EXPECT_EQ(Parse("SELECT 42"), "(select 42)");
-  EXPECT_EQ(Parse("SELECT 3.5"), "(select 3.500000)");
+  EXPECT_EQ(Parse("SELECT 3.5"), "(select 3.5)");
   EXPECT_EQ(Parse("SELECT 'text'"), "(select 'text')");
   EXPECT_EQ(Parse("SELECT NULL"), "(select NULL)");
   EXPECT_EQ(Parse("SELECT TRUE"), "(select true)");

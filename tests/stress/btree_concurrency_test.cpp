@@ -157,5 +157,29 @@ TEST_F(BTreeConcurrencyTest, ReadersSeeConsistentStateWhileWritersSplit) {
   EXPECT_TRUE(tree_->Validate().ok()) << tree_->Validate().ToString();
 }
 
+// Validate used to latch a page while still holding its parent, the opposite order
+// to a split, so the two could wait for each other for ever.
+TEST_F(BTreeConcurrencyTest, ValidateRunsAlongsideWriters) {
+  constexpr int kThreads = 3;
+  constexpr int kPerThread = 700;
+  std::atomic<int> writing{kThreads};
+  std::vector<std::thread> writers;
+  for (int t = 0; t < kThreads; ++t) {
+    writers.emplace_back([&, t] {
+      for (int i = 0; i < kPerThread; ++i) {
+        const int32_t id = i * kThreads + t;
+        EXPECT_TRUE(tree_->Insert(Key(id), RID{700, static_cast<slot_id_t>(id % 1000)}).ok());
+      }
+      --writing;
+    });
+  }
+  do {
+    const Status valid = tree_->Validate();
+    EXPECT_TRUE(valid.ok()) << valid.ToString();
+  } while (writing.load() > 0);
+  for (auto& writer : writers) writer.join();
+  EXPECT_EQ(tree_->CountEntries().value(), static_cast<uint64_t>(kThreads * kPerThread));
+}
+
 }  // namespace
 }  // namespace slate

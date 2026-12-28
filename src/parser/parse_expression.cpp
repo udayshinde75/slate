@@ -1,6 +1,7 @@
 #include "../common/macros.h"
 #include "parser.h"
 
+#include <algorithm>
 #include <charconv>
 #include <string>
 #include <vector>
@@ -73,6 +74,19 @@ BinaryOp BinaryOpFor(TokenType type) {
   }
 }
 
+bool IEquals(std::string_view a, std::string_view lower) {
+  return a.size() == lower.size() &&
+         std::equal(a.begin(), a.end(), lower.begin(), [](char x, char y) {
+           return (x >= 'A' && x <= 'Z' ? static_cast<char>(x + 32) : x) == y;
+         });
+}
+
+// DATE '2026-12-28' and TIMESTAMP '...' are how standard SQL writes these.
+bool IsTypedLiteral(const Token& type, const Token& next) {
+  return (type.type == TokenType::kDate || type.type == TokenType::kTimestamp) &&
+         next.type == TokenType::kStringLiteral;
+}
+
 }  // namespace
 
 const char* BinaryOpName(BinaryOp op) noexcept {
@@ -101,7 +115,10 @@ const char* UnaryOpName(UnaryOp op) noexcept {
 }
 
 Result<Expr*> Parser::ParseExpr(int min_bp) {
+  const Nesting nesting(this);
+  if (nesting.too_deep()) return ErrorAt(Peek(), "the expression is nested too deeply");
   SLATE_ASSIGN_OR_RETURN(Expr* left, ParsePrefix());
+  int chained = 0;
 
   for (;;) {
     const Token& op = Peek();
@@ -109,6 +126,9 @@ Result<Expr*> Parser::ParseExpr(int min_bp) {
     if (power.left_bp == 0 || power.left_bp < min_bp) break;
 
     Advance();
+    // `a OR b OR c ...` nests to the left without recursing here, but everything
+    // that later walks the tree does recurse.
+    if (++chained > kMaxChain || static_cast<size_t>(chained) > StackRemaining() / 1024) return ErrorAt(op, "the expression has too many terms");
     SLATE_ASSIGN_OR_RETURN(left, ParseInfix(left, op, power.right_bp));
   }
   return left;
@@ -116,6 +136,16 @@ Result<Expr*> Parser::ParseExpr(int min_bp) {
 
 Result<Expr*> Parser::ParsePrefix() {
   const Token& token = Peek();
+
+  if (IsTypedLiteral(token, Peek(1))) {
+    Advance();
+    auto* text = MakeNode<LiteralExpr>(NodeType::kLiteral, Peek());
+    text->value = Value::Varchar(Advance().value);
+    auto* cast = MakeNode<CastExpr>(NodeType::kCast, token);
+    cast->operand = text;
+    cast->target = token.type == TokenType::kDate ? TypeId::kDate : TypeId::kTimestamp;
+    return static_cast<Expr*>(cast);
+  }
 
   switch (token.type) {
     case TokenType::kNumericLiteral: {
@@ -211,7 +241,7 @@ Result<Expr*> Parser::ParsePrefix() {
 
     case TokenType::kLParen: {
       // A parenthesised SELECT is a scalar subquery; anything else is grouping.
-      if (Peek(1).type == TokenType::kSelect) {
+      if (AtSelect(1)) {
         Advance();
         SLATE_ASSIGN_OR_RETURN(Statement* inner, ParseSelect());
         SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "scalar subquery").status());
@@ -254,6 +284,14 @@ Result<Expr*> Parser::ParsePrefix() {
       // A '(' straight after an identifier makes it a function call.
       if (Check(TokenType::kLParen)) {
         Advance();
+        if (IEquals(token.value, "cast")) {   // not reserved, so not a keyword
+          auto* cast = MakeNode<CastExpr>(NodeType::kCast, token);
+          SLATE_ASSIGN_OR_RETURN(cast->operand, ParseExpr(0));
+          SLATE_RETURN_IF_ERROR(Expect(TokenType::kAs, "CAST").status());
+          SLATE_ASSIGN_OR_RETURN(cast->target, ParseTypeName(&cast->length));
+          SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "CAST").status());
+          return static_cast<Expr*>(cast);
+        }
         auto* node = MakeNode<FunctionCallExpr>(NodeType::kFunctionCall, token);
         node->name = token.value;
         node->distinct = Match(TokenType::kDistinct);
@@ -328,7 +366,7 @@ Result<Expr*> Parser::ParseInfix(Expr* left, const Token& op, int right_bp) {
       SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, "IN list").status());
 
       // `IN (SELECT ...)` is membership in a query result, not in a list.
-      if (Check(TokenType::kSelect)) {
+      if (AtSelect()) {
         SLATE_ASSIGN_OR_RETURN(Statement* inner, ParseSelect());
         SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "IN subquery").status());
         auto* node = MakeNode<InSubqueryExpr>(NodeType::kInSubquery, op);

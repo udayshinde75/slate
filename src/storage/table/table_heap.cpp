@@ -13,10 +13,8 @@ Result<TableHeap> TableHeap::Create(BufferPoolManager* pool, LogManager* log, Tx
   // page. Without a record for it, recovery restores an addressable page with
   // no layout, and the first insert into the recovered table fails.
   //
-  // Logged as a link with no predecessor: the record's job is to make redo
-  // format the page, and kNewPage already does exactly that.
   if (log != nullptr && txn != nullptr) {
-    LogRecord record = LogRecord::LinkPage(txn->txn_id, txn->prev_lsn, first, kInvalidPageId);
+    LogRecord record = LogRecord::FormatPage(txn->txn_id, txn->prev_lsn, first);
     SLATE_ASSIGN_OR_RETURN(const lsn_t lsn, log->Append(record));
     txn->prev_lsn = lsn;
     PageHeader header = PageHeader::Decode(guard.mutable_data());
@@ -130,6 +128,10 @@ Result<RID> TableHeap::InsertTuple(TupleRef tuple, TxnContext* txn) {
       SLATE_ASSIGN_OR_RETURN(auto fresh, pool_->NewPage(PageType::kHeap));
       const page_id_t fresh_id = fresh.page_id();
       SlottedPage::Initialize(fresh.mutable_data(), fresh_id, kInvalidPageId);
+      SLATE_RETURN_IF_ERROR(LogAndStamp(
+          LogRecord::FormatPage(txn ? txn->txn_id : kInvalidTxnId,
+                                txn ? txn->prev_lsn : kInvalidLsn, fresh_id),
+          txn, fresh.mutable_data(), fresh_id));
       SlottedPage fresh_page{fresh.mutable_data()};
       SLATE_ASSIGN_OR_RETURN(const slot_id_t placed, fresh_page.Insert(tuple.bytes()));
       const RID fresh_rid{fresh_id, placed};

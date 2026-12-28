@@ -3,6 +3,8 @@
 #include "../common/macros.h"
 
 #include <algorithm>
+#include <cstring>
+#include <deque>
 #include <utility>
 
 namespace slate {
@@ -95,26 +97,121 @@ Status BPlusTree::LogAndStamp(LogRecord record, std::span<std::byte> page_bytes,
   return Status::Ok();
 }
 
-Status BPlusTree::LogSmo(std::span<std::byte> page_bytes, page_id_t page_id) {
-  if (log_ == nullptr) return Status::Ok();
-  // The whole page travels in the record. A split rearranges an unbounded
-  // number of entries across two pages, so a logical description would have to
-  // reproduce the split algorithm at recovery time; a page image does not.
-  return LogAndStamp(LogRecord::BTreeSmo(txn_ != nullptr ? txn_->txn_id : kInvalidTxnId,
-                                         txn_ != nullptr ? txn_->prev_lsn : kInvalidLsn,
-                                         page_id, page_bytes),
-                     page_bytes, page_id);
-}
+// ---------------------------------------------------------------------------
+// Structure changes
+// ---------------------------------------------------------------------------
+// One split or merge, however many levels it reaches.
+//
+// Each page involved is write-latched when first touched and stays latched, but
+// the work is done on private copies. Install() then writes ONE log record
+// holding every changed page and only afterwards copies them into place. Two
+// things follow:
+//
+//   - a crash finds the whole change in the log or none of it, never a sibling
+//     its parent does not know about;
+//   - an error part way (no frame, no disk) leaves the tree exactly as it was.
+//
+// Holding several latches cannot deadlock: only one structure change runs at a
+// time, and everything else in the tree holds at most one latch.
+class BPlusTree::StructureChange {
+ public:
+  struct Page {
+    page_id_t id = kInvalidPageId;
+    WritePageGuard guard;
+    std::vector<std::byte> image;
+    bool fresh = false;
+    bool freed = false;
+  };
+
+  explicit StructureChange(BPlusTree* tree) : tree_(tree) {}
+  StructureChange(const StructureChange&) = delete;
+  StructureChange& operator=(const StructureChange&) = delete;
+  ~StructureChange() {
+    if (installed_) return;
+    for (Page& page : pages_) {
+      if (!page.fresh) continue;
+      page.guard.Drop();
+      (void)tree_->pool_->DeletePage(page.id);   // never referred to by anything
+    }
+  }
+
+  // The working copy of a page, latching it on first use. Stays valid.
+  Result<Page*> Fetch(page_id_t id) {
+    for (Page& page : pages_) {
+      if (page.id == id) return &page;
+    }
+    SLATE_ASSIGN_OR_RETURN(auto guard, tree_->pool_->FetchPageWrite(id, AccessType::kLookup));
+    return Add(id, std::move(guard), /*fresh=*/false);
+  }
+
+  Result<Page*> Allocate(PageType type) {
+    SLATE_ASSIGN_OR_RETURN(auto guard, tree_->pool_->NewPage(type));
+    const page_id_t id = guard.page_id();
+    return Add(id, WritePageGuard{std::move(guard)}, /*fresh=*/true);
+  }
+
+  // The page is no longer part of the tree. Its latch is kept until Install().
+  static void Free(Page* page) { page->freed = true; }
+
+  Status Install() {
+    LogManager* log = tree_->log_;
+    TxnContext* txn = tree_->txn_;
+    lsn_t lsn = kInvalidLsn;
+    if (log != nullptr) {
+      LogRecord record = LogRecord::BTreeSmo(txn != nullptr ? txn->txn_id : kInvalidTxnId,
+                                             txn != nullptr ? txn->prev_lsn : kInvalidLsn);
+      for (const Page& page : pages_) {
+        if (!page.freed) record.AddPageImage(page.id, page.image);
+      }
+      SLATE_ASSIGN_OR_RETURN(lsn, log->Append(record));
+      if (txn != nullptr) txn->prev_lsn = lsn;
+    }
+    installed_ = true;
+
+    for (Page& page : pages_) {
+      if (page.freed) continue;
+      auto bytes = page.guard.mutable_data();
+      std::memcpy(bytes.data(), page.image.data(), page.image.size());
+      if (log != nullptr) {
+        PageHeader header = PageHeader::Decode(bytes);
+        header.lsn = lsn;
+        header.Encode(bytes);
+        SealPage(bytes, page.id);
+      }
+    }
+    // Everything is in place before anything is let go.
+    for (Page& page : pages_) page.guard.Drop();
+    for (const Page& page : pages_) {
+      if (page.freed) SLATE_RETURN_IF_ERROR(tree_->pool_->DeletePageAfter(page.id, lsn));
+    }
+    return Status::Ok();
+  }
+
+ private:
+  Page* Add(page_id_t id, WritePageGuard guard, bool fresh) {
+    Page& page = pages_.emplace_back();
+    page.id = id;
+    page.guard = std::move(guard);
+    page.image.assign(page.guard.data().begin(), page.guard.data().end());
+    page.fresh = fresh;
+    return &page;
+  }
+
+  BPlusTree* tree_;
+  std::deque<Page> pages_;   // a deque: Page* must survive later additions
+  bool installed_ = false;
+};
 
 Result<BPlusTree> BPlusTree::Create(BufferPoolManager* pool, KeySchema key_schema,
                                     LogManager* log) {
   SLATE_CHECK(pool != nullptr, "b+tree needs a buffer pool");
-  SLATE_ASSIGN_OR_RETURN(auto guard, pool->NewPage(PageType::kBTreeLeaf));
-  const page_id_t root = guard.page_id();
-  LeafPage::Initialize(guard.mutable_data(), root);
-  BPlusTree tree{pool, root, std::move(key_schema)};
+  BPlusTree tree{pool, kInvalidPageId, std::move(key_schema)};
   tree.set_log(log);
-  SLATE_RETURN_IF_ERROR(tree.LogSmo(guard.mutable_data(), root));
+  StructureChange change{&tree};
+  SLATE_ASSIGN_OR_RETURN(auto* root, change.Allocate(PageType::kBTreeLeaf));
+  LeafPage::Initialize(root->image, root->id);
+  tree.root_page_id_ = root->id;
+  SLATE_RETURN_IF_ERROR(change.Install());
   return tree;
 }
 
@@ -143,7 +240,7 @@ bool BPlusTree::LeafCoversKey(std::span<const std::byte> page,
 
 Status BPlusTree::DescendToLeaf(std::span<const std::byte> key, std::vector<PathEntry>* path,
                                 page_id_t* leaf_out) const {
-  page_id_t current = root_page_id_.load(std::memory_order_relaxed);
+  page_id_t current = root_page_id_;
   for (int depth = 0; depth < 64; ++depth) {
     SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(current, AccessType::kLookup));
     const NodeView node{guard.data()};
@@ -163,7 +260,7 @@ Status BPlusTree::DescendToLeaf(std::span<const std::byte> key, std::vector<Path
 }
 
 Result<page_id_t> BPlusTree::LeftmostLeaf() const {
-  page_id_t current = root_page_id_.load(std::memory_order_relaxed);
+  page_id_t current = root_page_id_;
   for (int depth = 0; depth < 64; ++depth) {
     SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(current, AccessType::kLookup));
     const NodeView node{guard.data()};
@@ -179,13 +276,27 @@ Result<page_id_t> BPlusTree::LeftmostLeaf() const {
 // Lookup
 // ---------------------------------------------------------------------------
 Result<RID> BPlusTree::Lookup(std::span<const std::byte> key) const {
-  page_id_t leaf_id = kInvalidPageId;
-  SLATE_RETURN_IF_ERROR(DescendToLeaf(key, nullptr, &leaf_id));
-  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(leaf_id, AccessType::kLookup));
+  SLATE_ASSIGN_OR_RETURN(auto guard, FindLeaf(key));
   const LeafView leaf{guard.data()};
   const uint16_t index = leaf.Find(key);
   if (index == leaf.key_count()) return Status::NotFound("key not present in index");
   return leaf.RidAt(index);
+}
+
+// The descent lets go of each page before taking the next, so the leaf it names
+// may have split, or been the root and become an internal node, by the time it
+// is latched. When it may no longer be the right one, look again with structure
+// changes held off.
+Result<ReadPageGuard> BPlusTree::FindLeaf(std::span<const std::byte> key) const {
+  page_id_t leaf_id = kInvalidPageId;
+  {
+    SLATE_RETURN_IF_ERROR(DescendToLeaf(key, nullptr, &leaf_id));
+    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(leaf_id, AccessType::kLookup));
+    if (NodeView{guard.data()}.is_leaf() && LeafCoversKey(guard.data(), key)) return guard;
+  }
+  std::lock_guard structure_lock(*structure_latch_);
+  SLATE_RETURN_IF_ERROR(DescendToLeaf(key, nullptr, &leaf_id));
+  return pool_->FetchPageRead(leaf_id, AccessType::kLookup);
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +337,7 @@ Status BPlusTree::Insert(std::span<const std::byte> key, RID rid) {
       if (inserted.ok()) {
         return LogAndStamp(LogRecord::IndexInsert(txn_ != nullptr ? txn_->txn_id : kInvalidTxnId,
                                                   txn_ != nullptr ? txn_->prev_lsn : kInvalidLsn,
-                                                  index_oid_, leaf_id, key, rid),
+                                                  root_page_id(), leaf_id, key, rid),
                            guard.mutable_data(), leaf_id);
       }
       if (inserted.code() != StatusCode::kOutOfRange) return inserted;
@@ -256,7 +367,7 @@ Status BPlusTree::Insert(std::span<const std::byte> key, RID rid) {
     if (inserted.ok()) {
       return LogAndStamp(LogRecord::IndexInsert(txn_ != nullptr ? txn_->txn_id : kInvalidTxnId,
                                                 txn_ != nullptr ? txn_->prev_lsn : kInvalidLsn,
-                                                index_oid_, leaf_id, key, rid),
+                                                root_page_id(), leaf_id, key, rid),
                          guard.mutable_data(), leaf_id);
     }
     if (inserted.code() != StatusCode::kOutOfRange) return inserted;
@@ -266,22 +377,21 @@ Status BPlusTree::Insert(std::span<const std::byte> key, RID rid) {
 
 Status BPlusTree::SplitLeafAndInsert(page_id_t leaf_id, std::span<const std::byte> key, RID rid,
                                      std::vector<PathEntry>* path) {
-  std::vector<LeafEntry> entries;
-  page_id_t old_next = kInvalidPageId;
-  bool is_rightmost = false;
-  {
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(leaf_id, AccessType::kLookup));
-    const LeafView leaf{guard.data()};
-    entries = leaf.ExtractAll();
-    old_next = leaf.next_page();
-    is_rightmost = old_next == kInvalidPageId;
-  }
+  StructureChange change{this};
+  SLATE_ASSIGN_OR_RETURN(auto* node, change.Fetch(leaf_id));
+  std::vector<LeafEntry> entries = LeafView{node->image}.ExtractAll();
+  const page_id_t old_next = LeafView{node->image}.next_page();
+  const bool is_rightmost = old_next == kInvalidPageId;
 
   // Place the new entry in sorted position, then decide where to cut.
   const auto at = std::lower_bound(entries.begin(), entries.end(), key,
                                    [](const LeafEntry& e, std::span<const std::byte> k) {
                                      return CompareKeys(e.key, k) < 0;
                                    });
+  if (at != entries.end() && CompareKeys(at->key, key) == 0) {
+    // Another writer got here between the caller's check and our latch.
+    return Status{StatusCode::kConstraintViolation, "duplicate key in unique index"};
+  }
   const bool appending_at_end = at == entries.end();
   entries.insert(at, LeafEntry{EncodedKey(key.begin(), key.end()), rid});
 
@@ -295,44 +405,28 @@ Status BPlusTree::SplitLeafAndInsert(page_id_t leaf_id, std::span<const std::byt
                                      entries.end());
   SLATE_CHECK(!left.empty() && !right.empty(), "leaf split produced an empty half");
 
-  // The images below carry the new key, which is enough for redo. But they are
-  // redo-only, so without this record undo would never learn that the key was
-  // inserted, and a rollback would leave it behind. Logged BEFORE the images: a
-  // crash in between undoes an insert that never happened, which is a no-op.
-  if (log_ != nullptr && txn_ != nullptr) {
-    LogRecord inserted = LogRecord::IndexInsert(txn_->txn_id, txn_->prev_lsn, index_oid_,
-                                                leaf_id, key, rid);
-    inserted.flags |= LogRecord::kUndoOnly;
-    SLATE_ASSIGN_OR_RETURN(txn_->prev_lsn, log_->Append(inserted));
+  // The root keeps its page for the life of the index, so that nothing outside
+  // the tree ever has to be told it moved. When it splits, both halves go to new
+  // pages and the root becomes their parent.
+  const bool is_root = leaf_id == root_page_id();
+  auto* left_node = node;
+  if (is_root) {
+    SLATE_ASSIGN_OR_RETURN(left_node, change.Allocate(PageType::kBTreeLeaf));
+    LeafPage::Initialize(left_node->image, left_node->id);
   }
+  SLATE_ASSIGN_OR_RETURN(auto* right_node, change.Allocate(PageType::kBTreeLeaf));
+  LeafPage::Initialize(right_node->image, right_node->id);
 
-  SLATE_ASSIGN_OR_RETURN(auto new_guard, pool_->NewPage(PageType::kBTreeLeaf));
-  const page_id_t new_leaf_id = new_guard.page_id();
-  LeafPage::Initialize(new_guard.mutable_data(), new_leaf_id);
-
-  // Each page touched by the split gets its own redo-only record carrying its
-  // full after-image. A split is not atomic across pages, so recovery must be
-  // able to reconstruct every one of them independently and in any order.
-  {
-    LeafPage new_leaf{new_guard.mutable_data()};
-    SLATE_RETURN_IF_ERROR(new_leaf.LoadAll(right));
-    new_leaf.set_next_page(old_next);
-    new_leaf.set_prev_page(leaf_id);
-    SLATE_RETURN_IF_ERROR(LogSmo(new_guard.mutable_data(), new_leaf_id));
-  }
-  {
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(leaf_id, AccessType::kLookup));
-    LeafPage leaf{guard.mutable_data()};
-    SLATE_RETURN_IF_ERROR(leaf.LoadAll(left));
-    leaf.set_next_page(new_leaf_id);
-    SLATE_RETURN_IF_ERROR(LogSmo(guard.mutable_data(), leaf_id));
-  }
+  LeafPage right_leaf{right_node->image};
+  SLATE_RETURN_IF_ERROR(right_leaf.LoadAll(right));
+  right_leaf.set_next_page(old_next);
+  right_leaf.set_prev_page(left_node->id);
+  LeafPage left_leaf{left_node->image};
+  SLATE_RETURN_IF_ERROR(left_leaf.LoadAll(left));
+  left_leaf.set_next_page(right_node->id);
   if (old_next != kInvalidPageId) {
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(old_next, AccessType::kLookup));
-    LeafPage{guard.mutable_data()}.set_prev_page(new_leaf_id);
-    // The successor's back-pointer changed too. Omitting this leaves a chain
-    // that reads correctly forward and is broken backward after a crash.
-    SLATE_RETURN_IF_ERROR(LogSmo(guard.mutable_data(), old_next));
+    SLATE_ASSIGN_OR_RETURN(auto* successor, change.Fetch(old_next));
+    LeafPage{successor->image}.set_prev_page(right_node->id);
   }
 
   // A LEAF SPLIT COPIES THE SEPARATOR UP: the key remains in the right leaf,
@@ -341,42 +435,44 @@ Status BPlusTree::SplitLeafAndInsert(page_id_t leaf_id, std::span<const std::byt
   // Getting these two backwards is the classic B+ tree bug -- the tree looks
   // correct for hundreds of inserts and then loses a key.
   const EncodedKey separator = right.front().key;
-  new_guard.Drop();
-  return InsertIntoParent(path, separator, new_leaf_id);
+  if (is_root) {
+    InternalPage::Initialize(node->image, node->id, /*level=*/1);
+    SLATE_RETURN_IF_ERROR(
+        InternalPage{node->image}.InitRoot(left_node->id, separator, right_node->id));
+  } else {
+    SLATE_RETURN_IF_ERROR(InsertIntoParent(&change, path, separator, right_node->id));
+  }
+
+  // The images carry the new key, which is enough for redo. But they are
+  // redo-only, so without this record undo would never learn that the key was
+  // inserted, and a rollback would leave it behind. Logged BEFORE the images: a
+  // crash in between undoes an insert that never happened, which is a no-op.
+  if (log_ != nullptr && txn_ != nullptr) {
+    LogRecord inserted = LogRecord::IndexInsert(txn_->txn_id, txn_->prev_lsn, root_page_id(),
+                                                leaf_id, key, rid);
+    inserted.flags |= LogRecord::kUndoOnly;
+    SLATE_ASSIGN_OR_RETURN(txn_->prev_lsn, log_->Append(inserted));
+  }
+  return change.Install();
 }
 
-Status BPlusTree::InsertIntoParent(std::vector<PathEntry>* path, const EncodedKey& separator,
-                                  page_id_t right_child) {
+Status BPlusTree::InsertIntoParent(StructureChange* change, std::vector<PathEntry>* path,
+                                   const EncodedKey& separator, page_id_t right_child) {
   EncodedKey up_key = separator;
   page_id_t new_right = right_child;
 
   while (!path->empty()) {
-    const PathEntry parent = path->back();
+    const page_id_t parent_id = path->back().page_id;
     path->pop_back();
+    SLATE_ASSIGN_OR_RETURN(auto* parent, change->Fetch(parent_id));
 
-    {
-      SLATE_ASSIGN_OR_RETURN(auto guard,
-                             pool_->FetchPageWrite(parent.page_id, AccessType::kLookup));
-      InternalPage node{guard.mutable_data()};
-      const Status inserted = node.InsertChild(up_key, new_right);
-      if (inserted.ok()) {
-        // The parent gained a child pointer. Without this record a crash leaves
-        // the split's new sibling on disk with nothing referencing it.
-        return LogSmo(guard.mutable_data(), parent.page_id);
-      }
-      if (inserted.code() != StatusCode::kOutOfRange) return inserted;
-    }
+    const Status inserted = InternalPage{parent->image}.InsertChild(up_key, new_right);
+    if (inserted.ok()) return Status::Ok();
+    if (inserted.code() != StatusCode::kOutOfRange) return inserted;
 
     // Full: split this internal node.
-    std::vector<InternalEntry> entries;
-    uint16_t level = 0;
-    {
-      SLATE_ASSIGN_OR_RETURN(auto guard,
-                             pool_->FetchPageRead(parent.page_id, AccessType::kLookup));
-      const InternalView node{guard.data()};
-      entries = node.ExtractAll();
-      level = node.level();
-    }
+    std::vector<InternalEntry> entries = InternalView{parent->image}.ExtractAll();
+    const uint16_t level = InternalView{parent->image}.level();
     // Insert the new child immediately right of the subtree its separator splits.
     size_t insert_at = entries.size();
     for (size_t i = 1; i < entries.size(); ++i) {
@@ -395,53 +491,30 @@ Status BPlusTree::InsertIntoParent(std::vector<PathEntry>* path, const EncodedKe
     // separator and is removed from both halves -- the new right node's leftmost
     // child has no separator above it, so its key is cleared.
     EncodedKey pushed = entries[split].key;
-    std::vector<InternalEntry> left(entries.begin(),
-                                    entries.begin() + static_cast<ptrdiff_t>(split));
+    const std::vector<InternalEntry> left(entries.begin(),
+                                          entries.begin() + static_cast<ptrdiff_t>(split));
     std::vector<InternalEntry> right(entries.begin() + static_cast<ptrdiff_t>(split),
                                      entries.end());
     right.front().key.clear();
 
-    SLATE_ASSIGN_OR_RETURN(auto new_guard, pool_->NewPage(PageType::kBTreeInternal));
-    const page_id_t new_node_id = new_guard.page_id();
-    InternalPage::Initialize(new_guard.mutable_data(), new_node_id, level);
-    {
-      InternalPage new_node{new_guard.mutable_data()};
-      SLATE_RETURN_IF_ERROR(new_node.LoadAll(right));
-      SLATE_RETURN_IF_ERROR(LogSmo(new_guard.mutable_data(), new_node_id));
+    const bool is_root = parent_id == root_page_id();
+    auto* left_node = parent;
+    if (is_root) {
+      SLATE_ASSIGN_OR_RETURN(left_node, change->Allocate(PageType::kBTreeInternal));
+      InternalPage::Initialize(left_node->image, left_node->id, level);
     }
-    {
-      SLATE_ASSIGN_OR_RETURN(auto guard,
-                             pool_->FetchPageWrite(parent.page_id, AccessType::kLookup));
-      InternalPage node{guard.mutable_data()};
-      SLATE_RETURN_IF_ERROR(node.LoadAll(left));
-      SLATE_RETURN_IF_ERROR(LogSmo(guard.mutable_data(), parent.page_id));
+    SLATE_ASSIGN_OR_RETURN(auto* right_node, change->Allocate(PageType::kBTreeInternal));
+    InternalPage::Initialize(right_node->image, right_node->id, level);
+    SLATE_RETURN_IF_ERROR(InternalPage{right_node->image}.LoadAll(right));
+    SLATE_RETURN_IF_ERROR(InternalPage{left_node->image}.LoadAll(left));
+    if (is_root) {
+      InternalPage::Initialize(parent->image, parent->id, static_cast<uint16_t>(level + 1));
+      return InternalPage{parent->image}.InitRoot(left_node->id, pushed, right_node->id);
     }
-    new_guard.Drop();
-
     up_key = std::move(pushed);
-    new_right = new_node_id;
+    new_right = right_node->id;
   }
-
-  // The root split: grow the tree by one level.
-  uint16_t old_level = 0;
-  {
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(root_page_id(), AccessType::kLookup));
-    old_level = NodeView{guard.data()}.level();
-  }
-  SLATE_ASSIGN_OR_RETURN(auto root_guard, pool_->NewPage(PageType::kBTreeInternal));
-  const page_id_t new_root = root_guard.page_id();
-  InternalPage::Initialize(root_guard.mutable_data(), new_root,
-                           static_cast<uint16_t>(old_level + 1));
-  InternalPage root{root_guard.mutable_data()};
-  SLATE_RETURN_IF_ERROR(root.InitRoot(root_page_id(), up_key, new_right));
-  SLATE_RETURN_IF_ERROR(LogSmo(root_guard.mutable_data(), new_root));
-  root_guard.Drop();
-  root_page_id_.store(new_root, std::memory_order_relaxed);
-  // Publish before returning. The split is already durable in the log; if the
-  // new root is not recorded anywhere, reopening finds the OLD root, which is
-  // now an interior node -- and every lookup silently misses half the tree.
-  if (root_changed_) SLATE_RETURN_IF_ERROR(root_changed_(new_root));
-  return Status::Ok();
+  return Status::Corruption("an index split ran out of parents before reaching the root");
 }
 
 // ---------------------------------------------------------------------------
@@ -461,236 +534,166 @@ Status BPlusTree::Remove(std::span<const std::byte> key) {
   page_id_t leaf_id = kInvalidPageId;
   SLATE_RETURN_IF_ERROR(DescendToLeaf(key, &path, &leaf_id));
 
-  bool underfull = false;
+  // Found before anything is changed, so that a removal which must also merge is
+  // one structure change from the start.
+  RID removed;
   {
     SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(leaf_id, AccessType::kLookup));
     LeafPage leaf{guard.mutable_data()};
     const uint16_t index = leaf.Find(key);
     if (index == leaf.key_count()) return Status::NotFound("key not present in index");
-    const RID removed = leaf.RidAt(index);
-    SLATE_RETURN_IF_ERROR(leaf.RemoveAt(index));
-    SLATE_RETURN_IF_ERROR(
-        LogAndStamp(LogRecord::IndexDelete(txn_ != nullptr ? txn_->txn_id : kInvalidTxnId,
-                                           txn_ != nullptr ? txn_->prev_lsn : kInvalidLsn,
-                                           index_oid_, leaf_id, key, removed),
-                    guard.mutable_data(), leaf_id));
-    underfull = leaf.IsUnderfull();
+    removed = leaf.RidAt(index);
+
+    // An empty root leaf is a legitimate empty tree, not an underflow.
+    const size_t used_after = leaf.UsedBytes() - key.size() - kLeafSlotSize;
+    if (leaf_id == root_page_id() || used_after * 2 >= kNodeUsableBytes) {
+      SLATE_RETURN_IF_ERROR(leaf.RemoveAt(index));
+      return LogAndStamp(LogRecord::IndexDelete(txn_ != nullptr ? txn_->txn_id : kInvalidTxnId,
+                                                txn_ != nullptr ? txn_->prev_lsn : kInvalidLsn,
+                                                root_page_id(), leaf_id, key, removed),
+                         guard.mutable_data(), leaf_id);
+    }
   }
 
-  // An empty root leaf is a legitimate empty tree, not an underflow.
-  if (leaf_id == root_page_id() || !underfull) return Status::Ok();
-  return Rebalance(&path, leaf_id);
+  StructureChange change{this};
+  SLATE_ASSIGN_OR_RETURN(auto* node, change.Fetch(leaf_id));
+  LeafPage leaf{node->image};
+  // Looked up again: an insert into this leaf may have moved it meanwhile.
+  const uint16_t index = leaf.Find(key);
+  if (index == leaf.key_count()) return Status::NotFound("key not present in index");
+  SLATE_RETURN_IF_ERROR(leaf.RemoveAt(index));
+  SLATE_RETURN_IF_ERROR(Rebalance(&change, &path, leaf_id));
+
+  // For undo alone, as in SplitLeafAndInsert.
+  if (log_ != nullptr && txn_ != nullptr) {
+    LogRecord record = LogRecord::IndexDelete(txn_->txn_id, txn_->prev_lsn, root_page_id(),
+                                              leaf_id, key, removed);
+    record.flags |= LogRecord::kUndoOnly;
+    SLATE_ASSIGN_OR_RETURN(txn_->prev_lsn, log_->Append(record));
+  }
+  return change.Install();
 }
 
-// Every page changed here is logged as a full image, exactly as a split does. An
-// unlogged merge is worse than a lost one: the pages reach disk in whatever order
-// eviction picks, and redo of later records then lands on the wrong layout.
-Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
+Status BPlusTree::Rebalance(StructureChange* change, std::vector<PathEntry>* path,
+                            page_id_t node_id) {
   while (!path->empty()) {
     const PathEntry parent_entry = path->back();
     path->pop_back();
     const page_id_t parent_id = parent_entry.page_id;
     const uint16_t index = parent_entry.child_index;
 
-    page_id_t left_sibling = kInvalidPageId;
-    page_id_t right_sibling = kInvalidPageId;
-    uint16_t child_count = 0;
-    bool node_is_leaf = false;
-    {
-      SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(parent_id, AccessType::kLookup));
-      const InternalView parent{guard.data()};
-      child_count = parent.child_count();
-      if (index > 0) left_sibling = parent.ChildAt(static_cast<uint16_t>(index - 1));
-      if (index + 1 < child_count) {
-        right_sibling = parent.ChildAt(static_cast<uint16_t>(index + 1));
-      }
-    }
-    {
-      SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(node_id, AccessType::kLookup));
-      node_is_leaf = NodeView{guard.data()}.is_leaf();
-    }
+    SLATE_ASSIGN_OR_RETURN(auto* parent, change->Fetch(parent_id));
+    const uint16_t child_count = InternalView{parent->image}.child_count();
+    // No sibling at all: only possible for a root with one child.
+    if (child_count < 2) return Status::Ok();
 
-    // Gather this node and each candidate sibling as entry lists, then decide
-    // between borrowing and merging by whether both halves would fit. Working
-    // in entry lists rather than in-page keeps the byte arithmetic in one place.
-    bool resolved = false;
-    for (int attempt = 0; attempt < 2 && !resolved; ++attempt) {
-      const bool use_right = attempt == 0;
-      const page_id_t sibling = use_right ? right_sibling : left_sibling;
-      if (sibling == kInvalidPageId) continue;
-      // The separator between the left and right of this pair.
-      const uint16_t separator_index = use_right ? static_cast<uint16_t>(index + 1) : index;
-      const page_id_t left_id = use_right ? node_id : sibling;
-      const page_id_t right_id = use_right ? sibling : node_id;
+    // Pair the node with its right sibling, or its left one if it is the last.
+    const bool use_right = index + 1 < child_count;
+    // The separator between the left and right of this pair.
+    const uint16_t separator_index = use_right ? static_cast<uint16_t>(index + 1) : index;
+    const page_id_t sibling_id = InternalView{parent->image}.ChildAt(
+        static_cast<uint16_t>(use_right ? index + 1 : index - 1));
+    SLATE_ASSIGN_OR_RETURN(auto* node, change->Fetch(node_id));
+    SLATE_ASSIGN_OR_RETURN(auto* sibling, change->Fetch(sibling_id));
+    auto* left_node = use_right ? node : sibling;
+    auto* right_node = use_right ? sibling : node;
 
-      if (node_is_leaf) {
-        std::vector<LeafEntry> left, right;
-        {
-          SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(left_id, AccessType::kLookup));
-          left = LeafView{g.data()}.ExtractAll();
-        }
-        {
-          SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(right_id, AccessType::kLookup));
-          right = LeafView{g.data()}.ExtractAll();
-        }
-        size_t total = 0;
-        for (const auto& e : left) total += LeafEntrySize(e);
-        for (const auto& e : right) total += LeafEntrySize(e);
+    // A borrow replaces the separator, and a longer one may not fit a full
+    // parent. Then nothing is shared and the node stays sparse, which costs
+    // space and breaks nothing.
+    const auto separator_fits = [&](const EncodedKey& replacement) {
+      const std::vector<InternalEntry> entries = InternalView{parent->image}.ExtractAll();
+      size_t total = replacement.size() - entries[separator_index].key.size();
+      for (const auto& e : entries) total += InternalEntrySize(e);
+      return total <= kNodeUsableBytes;
+    };
 
-        if (total <= kNodeUsableBytes) {
-          // MERGE: everything into the left node, then drop the right one.
-          std::vector<LeafEntry> merged = left;
-          merged.insert(merged.end(), right.begin(), right.end());
-          page_id_t right_next = kInvalidPageId;
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(right_id, AccessType::kLookup));
-            right_next = LeafView{g.data()}.next_page();
-          }
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(left_id, AccessType::kLookup));
-            LeafPage page{g.mutable_data()};
-            SLATE_RETURN_IF_ERROR(page.LoadAll(merged));
-            page.set_next_page(right_next);
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
-          }
-          if (right_next != kInvalidPageId) {
-            SLATE_ASSIGN_OR_RETURN(auto g,
-                                   pool_->FetchPageWrite(right_next, AccessType::kLookup));
-            LeafPage{g.mutable_data()}.set_prev_page(left_id);
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), right_next));
-          }
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
-            SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.RemoveAt(separator_index));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
-          }
-          SLATE_RETURN_IF_ERROR(pool_->DeletePage(right_id));
-        } else {
-          // BORROW: redistribute evenly, then republish the separator.
-          std::vector<LeafEntry> all = left;
-          all.insert(all.end(), right.begin(), right.end());
-          const size_t split = FeasibleSplit(all, all.size() / 2, LeafEntrySize);
-          const std::vector<LeafEntry> new_left(all.begin(),
-                                                all.begin() + static_cast<ptrdiff_t>(split));
-          const std::vector<LeafEntry> new_right(all.begin() + static_cast<ptrdiff_t>(split),
-                                                 all.end());
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(left_id, AccessType::kLookup));
-            SLATE_RETURN_IF_ERROR(LeafPage{g.mutable_data()}.LoadAll(new_left));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
-          }
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(right_id, AccessType::kLookup));
-            SLATE_RETURN_IF_ERROR(LeafPage{g.mutable_data()}.LoadAll(new_right));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), right_id));
-          }
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
-            InternalPage parent{g.mutable_data()};
-            std::vector<InternalEntry> entries = parent.ExtractAll();
-            entries[separator_index].key = new_right.front().key;
-            SLATE_RETURN_IF_ERROR(parent.LoadAll(entries));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
-          }
-          return Status::Ok();  // borrowing never propagates
+    // Work in entry lists rather than in-page, which keeps the byte arithmetic in
+    // one place: merge if everything fits in one node, otherwise share evenly.
+    bool merged = false;
+    EncodedKey new_separator;
+    if (NodeView{node->image}.is_leaf()) {
+      std::vector<LeafEntry> all = LeafView{left_node->image}.ExtractAll();
+      const std::vector<LeafEntry> right = LeafView{right_node->image}.ExtractAll();
+      all.insert(all.end(), right.begin(), right.end());
+      size_t total = 0;
+      for (const auto& e : all) total += LeafEntrySize(e);
+
+      LeafPage left_leaf{left_node->image};
+      if (total <= kNodeUsableBytes) {
+        const page_id_t right_next = LeafView{right_node->image}.next_page();
+        SLATE_RETURN_IF_ERROR(left_leaf.LoadAll(all));
+        left_leaf.set_next_page(right_next);
+        if (right_next != kInvalidPageId) {
+          SLATE_ASSIGN_OR_RETURN(auto* successor, change->Fetch(right_next));
+          LeafPage{successor->image}.set_prev_page(left_node->id);
         }
+        merged = true;
       } else {
-        // Internal node. The separator between the pair comes DOWN into the
-        // merged/redistributed node, because an internal node's leftmost child
-        // has no separator of its own.
-        std::vector<InternalEntry> left, right;
-        EncodedKey separator;
-        {
-          SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(parent_id, AccessType::kLookup));
-          const InternalView parent{g.data()};
-          const auto k = parent.KeyAt(separator_index);
-          separator.assign(k.begin(), k.end());
-        }
-        {
-          SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(left_id, AccessType::kLookup));
-          left = InternalView{g.data()}.ExtractAll();
-        }
-        {
-          SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(right_id, AccessType::kLookup));
-          right = InternalView{g.data()}.ExtractAll();
-        }
-        std::vector<InternalEntry> all = left;
-        right.front().key = separator;  // pull the separator down
-        all.insert(all.end(), right.begin(), right.end());
+        const size_t split = FeasibleSplit(all, all.size() / 2, LeafEntrySize);
+        new_separator = all[split].key;
+        if (!separator_fits(new_separator)) return Status::Ok();
+        SLATE_RETURN_IF_ERROR(left_leaf.LoadAll(std::span{all}.first(split)));
+        SLATE_RETURN_IF_ERROR(
+            LeafPage{right_node->image}.LoadAll(std::span{all}.subspan(split)));
+      }
+    } else {
+      // Internal node. The separator between the pair comes DOWN into the
+      // merged/redistributed node, because an internal node's leftmost child
+      // has no separator of its own.
+      std::vector<InternalEntry> all = InternalView{left_node->image}.ExtractAll();
+      std::vector<InternalEntry> right = InternalView{right_node->image}.ExtractAll();
+      const auto separator = InternalView{parent->image}.KeyAt(separator_index);
+      right.front().key.assign(separator.begin(), separator.end());
+      all.insert(all.end(), right.begin(), right.end());
+      size_t total = 0;
+      for (const auto& e : all) total += InternalEntrySize(e);
 
-        size_t total = 0;
-        for (const auto& e : all) total += InternalEntrySize(e);
+      if (total <= kNodeUsableBytes) {
+        SLATE_RETURN_IF_ERROR(InternalPage{left_node->image}.LoadAll(all));
+        merged = true;
+      } else {
+        const size_t split = FeasibleSplit(all, all.size() / 2, InternalEntrySize);
+        // The key that lands at the boundary goes back UP to the parent.
+        new_separator = std::move(all[split].key);
+        if (!separator_fits(new_separator)) return Status::Ok();
+        all[split].key.clear();
+        SLATE_RETURN_IF_ERROR(
+            InternalPage{left_node->image}.LoadAll(std::span{all}.first(split)));
+        SLATE_RETURN_IF_ERROR(
+            InternalPage{right_node->image}.LoadAll(std::span{all}.subspan(split)));
+      }
+    }
 
-        if (total <= kNodeUsableBytes) {
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(left_id, AccessType::kLookup));
-            SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.LoadAll(all));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
-          }
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
-            SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.RemoveAt(separator_index));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
-          }
-          SLATE_RETURN_IF_ERROR(pool_->DeletePage(right_id));
+    if (!merged) {   // the parent keeps both children; borrowing never propagates
+      std::vector<InternalEntry> entries = InternalView{parent->image}.ExtractAll();
+      entries[separator_index].key = std::move(new_separator);
+      return InternalPage{parent->image}.LoadAll(entries);
+    }
+
+    StructureChange::Free(right_node);
+    SLATE_RETURN_IF_ERROR(InternalPage{parent->image}.RemoveAt(separator_index));
+
+    if (parent_id == root_page_id()) {
+      // Down to one child: the root takes over its content, for the reason given
+      // in SplitLeafAndInsert.
+      if (InternalView{parent->image}.child_count() == 1) {
+        if (NodeView{left_node->image}.is_leaf()) {
+          const std::vector<LeafEntry> entries = LeafView{left_node->image}.ExtractAll();
+          LeafPage::Initialize(parent->image, parent_id);
+          SLATE_RETURN_IF_ERROR(LeafPage{parent->image}.LoadAll(entries));
         } else {
-          const size_t split = FeasibleSplit(all, all.size() / 2, InternalEntrySize);
-          std::vector<InternalEntry> new_left(all.begin(),
-                                              all.begin() + static_cast<ptrdiff_t>(split));
-          std::vector<InternalEntry> new_right(all.begin() + static_cast<ptrdiff_t>(split),
-                                               all.end());
-          // The key that lands at the boundary goes back UP to the parent.
-          EncodedKey new_separator = new_right.front().key;
-          new_right.front().key.clear();
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(left_id, AccessType::kLookup));
-            SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.LoadAll(new_left));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), left_id));
-          }
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(right_id, AccessType::kLookup));
-            SLATE_RETURN_IF_ERROR(InternalPage{g.mutable_data()}.LoadAll(new_right));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), right_id));
-          }
-          {
-            SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageWrite(parent_id, AccessType::kLookup));
-            InternalPage parent{g.mutable_data()};
-            std::vector<InternalEntry> entries = parent.ExtractAll();
-            entries[separator_index].key = new_separator;
-            SLATE_RETURN_IF_ERROR(parent.LoadAll(entries));
-            SLATE_RETURN_IF_ERROR(LogSmo(g.mutable_data(), parent_id));
-          }
-          return Status::Ok();
+          const std::vector<InternalEntry> entries =
+              InternalView{left_node->image}.ExtractAll();
+          InternalPage::Initialize(parent->image, parent_id,
+                                   InternalView{left_node->image}.level());
+          SLATE_RETURN_IF_ERROR(InternalPage{parent->image}.LoadAll(entries));
         }
-      }
-      resolved = true;
-    }
-
-    if (!resolved) {
-      // No sibling at all: only possible for a root with one child.
-      return Status::Ok();
-    }
-
-    // The parent lost an entry. Collapse the root if it is down to one child,
-    // otherwise keep rebalancing upward.
-    if (parent_id == root_page_id_) {
-      SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(parent_id, AccessType::kLookup));
-      const InternalView parent{g.data()};
-      if (parent.child_count() == 1) {
-        const page_id_t only_child = parent.ChildAt(0);
-        g.Drop();
-        root_page_id_ = only_child;
-        // Publish before freeing, for the reason a root split does -- and here
-        // the old root is about to be handed to someone else.
-        if (root_changed_) SLATE_RETURN_IF_ERROR(root_changed_(only_child));
-        SLATE_RETURN_IF_ERROR(pool_->DeletePage(parent_id));
+        StructureChange::Free(left_node);
       }
       return Status::Ok();
     }
-    {
-      SLATE_ASSIGN_OR_RETURN(auto g, pool_->FetchPageRead(parent_id, AccessType::kLookup));
-      if (!InternalView{g.data()}.IsUnderfull()) return Status::Ok();
-    }
+    if (!InternalView{parent->image}.IsUnderfull()) return Status::Ok();
     node_id = parent_id;
   }
   return Status::Ok();
@@ -701,7 +704,7 @@ Status BPlusTree::Rebalance(std::vector<PathEntry>* path, page_id_t node_id) {
 // ---------------------------------------------------------------------------
 IndexIterator BPlusTree::Begin() const {
   auto leftmost = LeftmostLeaf();
-  if (!leftmost.ok()) return IndexIterator{};
+  if (!leftmost.ok()) return IndexIterator{leftmost.status()};
   return IndexIterator{this, leftmost.value(), 0};
 }
 
@@ -710,11 +713,11 @@ IndexIterator BPlusTree::Last() const {
   // faster, but "maximal" is not expressible for a variable-length encoded key
   // -- any sentinel could collide with a real one.
   page_id_t leaf_id = kInvalidPageId;
-  if (!DescendToLeaf({}, nullptr, &leaf_id).ok()) return IndexIterator{};
+  if (Status s = DescendToLeaf({}, nullptr, &leaf_id); !s.ok()) return IndexIterator{s};
 
   for (;;) {
     auto guard = pool_->FetchPageRead(leaf_id, AccessType::kScan);
-    if (!guard.ok()) return IndexIterator{};
+    if (!guard.ok()) return IndexIterator{guard.status()};
     const LeafView leaf{guard.value().data()};
     const page_id_t next = leaf.next_page();
     if (next == kInvalidPageId) {
@@ -732,10 +735,9 @@ IndexIterator BPlusTree::SeekLast(std::span<const std::byte> key) const {
   // after, so stepping back one lands on the entry we want -- and when
   // LowerBound returns 0, everything in this leaf is already greater, so the
   // answer lies in the predecessor.
-  page_id_t leaf_id = kInvalidPageId;
-  if (!DescendToLeaf(key, nullptr, &leaf_id).ok()) return IndexIterator{};
-  auto guard = pool_->FetchPageRead(leaf_id, AccessType::kLookup);
-  if (!guard.ok()) return IndexIterator{};
+  auto guard = FindLeaf(key);
+  if (!guard.ok()) return IndexIterator{guard.status()};
+  const page_id_t leaf_id = guard.value().page_id();
 
   const LeafView leaf{guard.value().data()};
   uint16_t index = leaf.LowerBound(key);
@@ -763,10 +765,9 @@ IndexIterator BPlusTree::SeekLast(std::span<const std::byte> key) const {
 }
 
 IndexIterator BPlusTree::Seek(std::span<const std::byte> key) const {
-  page_id_t leaf_id = kInvalidPageId;
-  if (!DescendToLeaf(key, nullptr, &leaf_id).ok()) return IndexIterator{};
-  auto guard = pool_->FetchPageRead(leaf_id, AccessType::kLookup);
-  if (!guard.ok()) return IndexIterator{};
+  auto guard = FindLeaf(key);
+  if (!guard.ok()) return IndexIterator{guard.status()};
+  const page_id_t leaf_id = guard.value().page_id();
   const uint16_t index = LeafView{guard.value().data()}.LowerBound(key);
   guard.value().Drop();
   return IndexIterator{this, leaf_id, index};
@@ -777,6 +778,16 @@ IndexIterator::IndexIterator(const BPlusTree* tree, page_id_t page, uint16_t ind
   Materialize();
 }
 
+// An iterator holds no latch between steps, so a split of the root can turn the
+// leaf it stands on into an internal node. Say so rather than read it as a leaf.
+bool IndexIterator::CheckIsLeaf(std::span<const std::byte> page) {
+  if (NodeView{page}.is_leaf()) return true;
+  status_ = Status::Corruption("the index was restructured under a scan");
+  page_id_ = kInvalidPageId;
+  index_ = 0;
+  return false;
+}
+
 void IndexIterator::Materialize() {
   while (page_id_ != kInvalidPageId) {
     auto guard = tree_->pool()->FetchPageRead(page_id_, AccessType::kScan);
@@ -785,6 +796,7 @@ void IndexIterator::Materialize() {
       page_id_ = kInvalidPageId;
       return;
     }
+    if (!CheckIsLeaf(guard.value().data())) return;
     const LeafView leaf{guard.value().data()};
     if (index_ < leaf.key_count()) {
       const auto k = leaf.KeyAt(index_);
@@ -811,6 +823,7 @@ IndexIterator& IndexIterator::operator--() {
       page_id_ = kInvalidPageId;
       return *this;
     }
+    if (!CheckIsLeaf(guard.value().data())) return *this;
     const LeafView leaf{guard.value().data()};
     page_id_ = leaf.prev_page();
     index_ = kBeforeFirst;
@@ -834,6 +847,7 @@ void IndexIterator::MaterializeBackward() {
       page_id_ = kInvalidPageId;
       return;
     }
+    if (!CheckIsLeaf(guard.value().data())) return;
     const LeafView leaf{guard.value().data()};
     if (index_ == kBeforeFirst) {
       if (leaf.key_count() == 0) {
@@ -875,7 +889,7 @@ IndexIterator& IndexIterator::operator++() {
 // ---------------------------------------------------------------------------
 Result<uint32_t> BPlusTree::Height() const {
   uint32_t height = 1;
-  page_id_t current = root_page_id_.load(std::memory_order_relaxed);
+  page_id_t current = root_page_id_;
   for (int depth = 0; depth < 64; ++depth) {
     SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(current, AccessType::kLookup));
     const NodeView node{guard.data()};
@@ -888,28 +902,34 @@ Result<uint32_t> BPlusTree::Height() const {
 
 Result<uint64_t> BPlusTree::CountEntries() const {
   uint64_t count = 0;
-  for (auto it = Begin(); it != End(); ++it) {
-    SLATE_RETURN_IF_ERROR(it.status());
-    ++count;
-  }
+  auto it = Begin();
+  for (; it != End(); ++it) ++count;
+  SLATE_RETURN_IF_ERROR(it.status());
   return count;
 }
 
 Result<uint32_t> BPlusTree::CountPages() const {
-  std::vector<page_id_t> frontier{root_page_id_};
-  uint32_t pages = 0;
-  while (!frontier.empty()) {
-    const page_id_t current = frontier.back();
-    frontier.pop_back();
-    ++pages;
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(current, AccessType::kScan));
-    const NodeView node{guard.data()};
+  SLATE_ASSIGN_OR_RETURN(const std::vector<page_id_t> pages, PageIds());
+  return static_cast<uint32_t>(pages.size());
+}
+
+Result<std::vector<page_id_t>> BPlusTree::PageIds() const {
+  std::vector<page_id_t> pages{root_page_id_};
+  std::vector<page_id_t> leaves;
+  for (size_t next = 0; next < pages.size(); ++next) {
+    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(pages[next], AccessType::kScan));
+    const InternalView node{guard.data()};
     if (node.is_leaf()) continue;
-    const InternalView internal{guard.data()};
-    for (uint16_t i = 0; i < internal.child_count(); ++i) {
-      frontier.push_back(internal.ChildAt(i));
+    // The children of the lowest internal level are leaves: named, not read.
+    for (uint16_t i = 0; i < node.child_count(); ++i) {
+      if (node.level() == 1) {
+        leaves.push_back(node.ChildAt(i));
+      } else {
+        pages.push_back(node.ChildAt(i));
+      }
     }
   }
+  pages.insert(pages.end(), leaves.begin(), leaves.end());
   return pages;
 }
 
@@ -929,6 +949,8 @@ Result<double> BPlusTree::LeafFillFactor() const {
 }
 
 Status BPlusTree::Validate() const {
+  // A split half seen, half not would look like damage.
+  std::lock_guard structure_lock(*structure_latch_);
   uint32_t leaf_depth = 0;
   SLATE_RETURN_IF_ERROR(ValidateSubtree(root_page_id_, {}, false, {}, false,
                                         /*expected_level=*/0xFFFF, /*is_root=*/true,
@@ -973,8 +995,13 @@ Status BPlusTree::ValidateSubtree(page_id_t page_id, std::span<const std::byte> 
                                   bool has_upper, uint16_t expected_level, bool is_root,
                                   uint32_t* leaf_depth, uint32_t depth) const {
   if (depth > 64) return Status::Corruption("b+tree deeper than 64 levels");
-  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(page_id, AccessType::kScan));
-  const NodeView node{guard.data()};
+  // A copy, so that no latch is held on the way down: see StructureChange.
+  std::vector<std::byte> page;
+  {
+    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(page_id, AccessType::kScan));
+    page.assign(guard.data().begin(), guard.data().end());
+  }
+  const NodeView node{page};
 
   if (expected_level != 0xFFFF && node.level() != expected_level) {
     return Status::Corruption("node " + std::to_string(page_id) + " has level " +
@@ -991,7 +1018,7 @@ Status BPlusTree::ValidateSubtree(page_id_t page_id, std::span<const std::byte> 
                                 std::to_string(depth + 1) + ", expected " +
                                 std::to_string(*leaf_depth));
     }
-    const LeafView leaf{guard.data()};
+    const LeafView leaf{page};
     for (uint16_t i = 0; i < leaf.key_count(); ++i) {
       const auto k = leaf.KeyAt(i);
       if (i > 0 && CompareKeys(leaf.KeyAt(static_cast<uint16_t>(i - 1)), k) >= 0) {
@@ -1012,7 +1039,7 @@ Status BPlusTree::ValidateSubtree(page_id_t page_id, std::span<const std::byte> 
     return Status::Ok();
   }
 
-  const InternalView internal{guard.data()};
+  const InternalView internal{page};
   if (internal.child_count() < 2 && !is_root) {
     return Status::Corruption("non-root internal node " + std::to_string(page_id) + " has " +
                               std::to_string(internal.child_count()) + " children");

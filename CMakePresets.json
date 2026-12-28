@@ -116,6 +116,9 @@
     {
       "name": "tsan",
       "configurePreset": "tsan",
+      "environment": {
+        "TSAN_OPTIONS": "suppressions=\"${sourceDir}/cmake/tsan.supp\""
+      },
       "output": {
         "outputOnFailure": true
       }

@@ -4,6 +4,8 @@
 add_library(slate_common STATIC
   common/status.cpp
   common/value.cpp
+  common/stack_guard.cpp
+  common/value_cast.cpp
   common/arena.cpp
   common/crc32c.cpp)
 
@@ -128,6 +130,7 @@ add_library(slate::planner ALIAS slate_planner)
 # ---------------------------------------------------------------------------
 add_library(slate_execution STATIC
   execution/expression_evaluator.cpp
+  execution/scalar_function.cpp
   execution/executor.cpp)
 target_link_libraries(slate_execution PUBLIC slate_planner slate_concurrency PRIVATE slate_warnings)
 add_library(slate::execution ALIAS slate_execution)

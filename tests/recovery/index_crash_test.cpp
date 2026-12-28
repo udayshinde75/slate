@@ -114,11 +114,6 @@ TEST_F(IndexCrashTest, HeapAndIndexAgreeAfterASigkill) {
     if (index == nullptr) ::_exit(28);
     BPlusTree tree = BPlusTree::Open(engine.value()->pool(), index->root_page_id, *key_schema_);
     tree.set_log(engine.value()->log());
-    // Root splits are published through the catalog, not remembered by hand.
-    Catalog* catalog = engine.value()->catalog();
-    const index_oid_t oid = index->oid;
-    tree.set_root_changed_handler(
-        [catalog, oid](page_id_t new_root) { return catalog->UpdateIndexRoot(oid, new_root); });
 
     TxnContext txn{1, kInvalidLsn, nullptr};
     tree.set_txn(&txn);
@@ -233,12 +228,9 @@ TEST_F(IndexCrashTest, RootSplitSurvivesACrash) {
     IndexInfo* index = catalog->GetIndex("idx");
     if (index == nullptr) ::_exit(28);
     const page_id_t original_root = index->root_page_id;
-    const index_oid_t oid = index->oid;
 
     BPlusTree tree = BPlusTree::Open(engine.value()->pool(), original_root, *key_schema_);
     tree.set_log(engine.value()->log());
-    tree.set_root_changed_handler(
-        [catalog, oid](page_id_t new_root) { return catalog->UpdateIndexRoot(oid, new_root); });
 
     TxnContext txn{1, kInvalidLsn, nullptr};
     tree.set_txn(&txn);
@@ -251,8 +243,9 @@ TEST_F(IndexCrashTest, RootSplitSurvivesACrash) {
         ::_exit(25);
       }
     }
-    // The whole point: the root must have moved.
-    if (tree.root_page_id() == original_root) ::_exit(30);
+    // The whole point: the root must have split.
+    auto height = tree.Height();
+    if (!height.ok() || height.value() < 2) ::_exit(30);
 
     LogRecord commit = LogRecord::Commit(1, txn.prev_lsn);
     if (!engine.value()->log()->Append(commit).ok()) ::_exit(26);

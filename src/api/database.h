@@ -15,8 +15,11 @@
 
 #include "../execution/executor.h"
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,9 +29,22 @@ namespace slate {
 class Engine;
 class Connection;
 
+// The connections a database has open. Shared, because either side may be
+// destroyed first.
+struct Sessions {
+  std::mutex latch;
+  std::set<Connection*> open;
+  bool closed = false;
+};
+
 struct DatabaseOptions {
   size_t buffer_pool_bytes = 128u * 1024 * 1024;
   bool synchronous = true;      // false trades durability for speed; tests only
+  // How long a statement waits for another connection's transaction to finish.
+  std::chrono::milliseconds lock_timeout{30000};
+  // Past this size the log is emptied, at the first moment no transaction is
+  // open. It bounds the log file and how long recovery takes.
+  size_t log_limit_bytes = 64u * 1024 * 1024;
 };
 
 class Database {
@@ -43,7 +59,9 @@ class Database {
   // separate connections are independent.
   Result<std::unique_ptr<Connection>> Connect();
 
-  // Flush, checkpoint, and mark the database cleanly shut down. Idempotent, and
+  // Rolls back whatever transactions are still open, waiting for statements that
+  // are running, and refuses further ones. Then flush, checkpoint, and mark the
+  // database cleanly shut down. Idempotent, and
   // called by the destructor -- but calling it explicitly is how a caller finds
   // out that the final flush failed.
   Status Close();
@@ -54,10 +72,12 @@ class Database {
  private:
   Database() = default;
 
+  friend class Connection;
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<LockManager> locks_;
   std::unique_ptr<TransactionManager> transactions_;
-  bool closed_ = false;
+  std::shared_ptr<Sessions> sessions_ = std::make_shared<Sessions>();
+  size_t log_limit_bytes_ = 0;
 };
 
 class Connection {
@@ -83,20 +103,47 @@ class Connection {
  private:
   friend class Database;
   Connection(Database* database, Engine* engine, LockManager* locks,
-             TransactionManager* transactions)
-      : database_(database), engine_(engine), locks_(locks), transactions_(transactions) {}
+             TransactionManager* transactions, std::shared_ptr<Sessions> sessions)
+      : database_(database),
+        engine_(engine),
+        locks_(locks),
+        transactions_(transactions),
+        sessions_(std::move(sessions)) {}
 
-  // Runs `body` inside a transaction, committing it if this connection has no
-  // explicit one open. This is autocommit, and it is the reason a bare INSERT
-  // is durable without anyone typing COMMIT.
-  Result<QueryResult> RunStatement(const BoundStatement& bound,
-                                   const std::vector<Value>& parameters);
+  // The public calls without taking `latch_`.
+  Status CheckOpen() const;
+  Status BeginLocked();
+  Status CommitLocked();
+  Status RollbackLocked();
+  Result<QueryResult> ExecuteLocked(std::string_view sql, const std::vector<Value>& parameters);
+
+  // Locks what the statement touches, binds it and runs it in `txn`.
+  Result<QueryResult> RunStatement(const ParseResult& parsed,
+                                   const std::vector<Value>& parameters, Transaction* txn);
+  Status LockTable(Transaction* txn, LockMode mode, table_oid_t table);
+
+  // Both end `txn`, DDL included. If the change can be neither kept nor taken
+  // back, the engine is stopped so that recovery settles it.
+  Status CommitTransaction(Transaction* txn);
+  Status AbortTransaction(Transaction* txn);
+  // Takes back everything since `savepoint`, leaving `txn` open.
+  struct Savepoint {
+    lsn_t lsn = 0;
+    size_t created = 0;
+    size_t dropped = 0;
+    size_t renames = 0;
+  };
+  Status UndoTo(Transaction* txn, const Savepoint& savepoint);
 
   Database* database_;
   Engine* engine_;
   LockManager* locks_;
   TransactionManager* transactions_;
+  std::shared_ptr<Sessions> sessions_;
+  std::mutex latch_;             // held while a statement runs
+  bool closed_ = false;          // the database went first; the pointers above are dead
   Transaction* txn_ = nullptr;   // non-null only inside an explicit transaction
+  DdlChanges ddl_;               // of the current transaction
 };
 
 }  // namespace slate

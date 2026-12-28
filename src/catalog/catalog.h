@@ -82,6 +82,32 @@ struct TableInfo {
   Schema schema;
   page_id_t first_page_id = kInvalidPageId;
   std::unique_ptr<TableHeap> heap;
+
+  // Roughly how many rows there are; -1 until somebody has counted. Kept up by
+  // INSERT and DELETE but not by rollback, which is good enough for choosing a
+  // plan and for nothing else.
+  mutable std::atomic<int64_t> row_estimate{-1};
+  void AdjustRowEstimate(int64_t by) const {
+    if (row_estimate.load(std::memory_order_relaxed) >= 0) {
+      row_estimate.fetch_add(by, std::memory_order_relaxed);
+    }
+  }
+};
+
+// Where a table or an index keeps its pages: a heap's first page, or an index's
+// root.
+struct StorageRef {
+  page_id_t first_page = kInvalidPageId;
+  bool is_index = false;
+};
+
+// The storage one transaction's DDL has made and discarded. Nothing is given back
+// while the transaction can still go either way: discarded pages are freed after
+// it commits, new ones after it rolls back.
+struct DdlChanges {
+  std::vector<StorageRef> created;
+  std::vector<StorageRef> dropped;
+  size_t renames = 0;   // these move no storage, but undoing one changes the catalog
 };
 
 class Catalog {
@@ -93,27 +119,38 @@ class Catalog {
   Catalog(const Catalog&) = delete;
   Catalog& operator=(const Catalog&) = delete;
 
-  Result<TableInfo*> CreateTable(std::string_view name, const Schema& schema);
+  // DDL is transactional. The rows describing a table are written under `txn`, so
+  // rolling it back, or crashing before it commits, takes them back like any
+  // other rows; the caller must then call Reload(). A null `txn` makes the change
+  // permanent at once.
+  Result<TableInfo*> CreateTable(std::string_view name, const Schema& schema,
+                                 TxnContext* txn = nullptr);
 
   // --- indexes ------------------------------------------------------------
   Result<IndexInfo*> CreateIndex(std::string_view name, table_oid_t table,
                                  page_id_t root_page_id,
                                  std::vector<column_id_t> key_columns,
-                                 bool is_unique = true, bool is_primary = false);
+                                 bool is_unique = true, bool is_primary = false,
+                                 TxnContext* txn = nullptr);
 
   [[nodiscard]] IndexInfo* GetIndex(std::string_view name);
   [[nodiscard]] IndexInfo* GetIndex(index_oid_t oid);
   [[nodiscard]] std::vector<IndexInfo*> GetTableIndexes(table_oid_t table);
 
-  // Records a new root after a root split.
-  //
-  // THIS IS NOT BOOKKEEPING. The root moves when it splits, and that lives in
-  // memory only unless it is written down. Reopening a tree at a stale root
-  // descends into what is now an interior subtree, so lookups silently see only
-  // part of the index -- wrong answers that look like correct ones. Every root
-  // split must call this.
-  Status UpdateIndexRoot(index_oid_t index, page_id_t new_root);
-  Status DropTable(std::string_view name);
+  // Drops the table and every index on it. With a transaction the pages stay
+  // allocated, for the caller to free once it commits; without one they are freed
+  // here.
+  Status DropTable(std::string_view name, TxnContext* txn = nullptr);
+  Status DropIndex(std::string_view name, TxnContext* txn = nullptr);
+
+  Status RenameTable(table_oid_t oid, std::string_view name, TxnContext* txn = nullptr);
+  // Replaces the names of a table's columns. Their number and types must stay the
+  // same: the rows already stored are read with them.
+  Status RenameColumns(table_oid_t oid, const Schema& schema, TxnContext* txn = nullptr);
+
+  // Rebuilds everything held in memory from the system tables. Every TableInfo*
+  // and IndexInfo* handed out before is invalid afterwards.
+  Status Reload();
 
   // nullptr when absent. Lookup is case-insensitive, matching SQL identifiers.
   [[nodiscard]] TableInfo* GetTable(std::string_view name);
@@ -132,7 +169,6 @@ class Catalog {
     return version_.load(std::memory_order_acquire);
   }
 
-  // Persist header changes. DDL is not yet atomic -- see the note in the .cpp.
   // Route catalog writes through the log, so DDL and index metadata are
   // recovered like user data. Until this is called the catalog writes
   // unlogged, which is what the bootstrap needs (it runs before a log exists).
@@ -148,11 +184,14 @@ class Catalog {
   // The context every catalog write logs under, or null before AttachLog.
   TxnContext* CatalogTxn();
 
-  Status WriteTableRow(table_oid_t oid, std::string_view name, page_id_t first_page);
-  Status WriteIndexRow(const IndexInfo& info);
+  Status WriteTableRow(table_oid_t oid, std::string_view name, page_id_t first_page,
+                       TxnContext* txn);
+  Status WriteIndexRow(const IndexInfo& info, TxnContext* txn);
   Status LoadIndexes();
-  Status WriteColumnRows(table_oid_t oid, const Schema& schema);
-  Status DeleteRowsFor(table_oid_t oid);
+  Status WriteColumnRows(table_oid_t oid, const Schema& schema, TxnContext* txn);
+  // Deletes the rows of system table `system` whose column `key` holds `oid`.
+  Status DeleteRows(table_oid_t system, column_id_t key, uint32_t oid, TxnContext* txn);
+  Status DropIndexLocked(index_oid_t oid, TxnContext* txn);
   Status FreeTablePages(page_id_t first_page);
   [[nodiscard]] TableInfo* FindLocked(std::string_view name) const;
 
