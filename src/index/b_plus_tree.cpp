@@ -949,6 +949,8 @@ Result<double> BPlusTree::LeafFillFactor() const {
 }
 
 Status BPlusTree::Validate() const {
+  // A split half seen, half not would look like damage.
+  std::lock_guard structure_lock(*structure_latch_);
   uint32_t leaf_depth = 0;
   SLATE_RETURN_IF_ERROR(ValidateSubtree(root_page_id_, {}, false, {}, false,
                                         /*expected_level=*/0xFFFF, /*is_root=*/true,
@@ -993,8 +995,13 @@ Status BPlusTree::ValidateSubtree(page_id_t page_id, std::span<const std::byte> 
                                   bool has_upper, uint16_t expected_level, bool is_root,
                                   uint32_t* leaf_depth, uint32_t depth) const {
   if (depth > 64) return Status::Corruption("b+tree deeper than 64 levels");
-  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(page_id, AccessType::kScan));
-  const NodeView node{guard.data()};
+  // A copy, so that no latch is held on the way down: see StructureChange.
+  std::vector<std::byte> page;
+  {
+    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(page_id, AccessType::kScan));
+    page.assign(guard.data().begin(), guard.data().end());
+  }
+  const NodeView node{page};
 
   if (expected_level != 0xFFFF && node.level() != expected_level) {
     return Status::Corruption("node " + std::to_string(page_id) + " has level " +
@@ -1011,7 +1018,7 @@ Status BPlusTree::ValidateSubtree(page_id_t page_id, std::span<const std::byte> 
                                 std::to_string(depth + 1) + ", expected " +
                                 std::to_string(*leaf_depth));
     }
-    const LeafView leaf{guard.data()};
+    const LeafView leaf{page};
     for (uint16_t i = 0; i < leaf.key_count(); ++i) {
       const auto k = leaf.KeyAt(i);
       if (i > 0 && CompareKeys(leaf.KeyAt(static_cast<uint16_t>(i - 1)), k) >= 0) {
@@ -1032,7 +1039,7 @@ Status BPlusTree::ValidateSubtree(page_id_t page_id, std::span<const std::byte> 
     return Status::Ok();
   }
 
-  const InternalView internal{guard.data()};
+  const InternalView internal{page};
   if (internal.child_count() < 2 && !is_root) {
     return Status::Corruption("non-root internal node " + std::to_string(page_id) + " has " +
                               std::to_string(internal.child_count()) + " children");
