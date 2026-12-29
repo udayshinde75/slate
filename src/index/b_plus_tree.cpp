@@ -167,6 +167,7 @@ class BPlusTree::StructureChange {
       if (txn != nullptr) txn->prev_lsn = lsn;
     }
     installed_ = true;
+    tree_->structure_->changes.fetch_add(1, std::memory_order_acq_rel);
 
     for (Page& page : pages_) {
       if (page.freed) continue;
@@ -222,39 +223,55 @@ BPlusTree BPlusTree::Open(BufferPoolManager* pool, page_id_t root, KeySchema key
 // ---------------------------------------------------------------------------
 // Descent
 // ---------------------------------------------------------------------------
-// Does this leaf still own `key`?
-//
-// The descent releases each level's read latch as it goes, so between choosing
-// a leaf and write-latching it the leaf may have split -- and the half we hold
-// may no longer be the half the key belongs to. A leaf owns a key when the key
-// is below its high key (the first key of its right sibling), which the split
-// maintains precisely so this question can be answered locally.
-bool BPlusTree::LeafCoversKey(std::span<const std::byte> page,
-                              std::span<const std::byte> key) const {
-  const LeafView leaf{page};
-  if (leaf.next_page() == kInvalidPageId) return true;   // rightmost: owns everything above
-  if (leaf.key_count() == 0) return true;
-  // Below the last key we hold, so no split could have moved this key right.
-  return CompareKeys(key, leaf.KeyAt(leaf.key_count() - 1)) <= 0;
+// Every descent passes the same few pages at the top. They are read without a pin
+// or a latch when the pool allows it, and otherwise the ordinary way, after which
+// it does. Either way the page is let go before the next one is looked at.
+Result<std::optional<BPlusTree::Step>> BPlusTree::StepDown(page_id_t page,
+                                                           std::span<const std::byte> key,
+                                                           ReadPageGuard* leaf) const {
+  Step step;
+  const auto choose = [&](std::span<const std::byte> bytes) {
+    const InternalView node{bytes};
+    step.child_index = node.FindChildIndex(key);
+    step.child = node.ChildAt(step.child_index);
+    step.level = node.level();
+  };
+  if (pool_->TryReadUnpinned(page, choose)) return std::optional{step};
+
+  SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(page, AccessType::kLookup));
+  // Read by itself: the rest of the header is written when the page is sealed.
+  const auto type = static_cast<PageType>(LoadU16(guard.data().data() + 16));
+  if (type != PageType::kBTreeLeaf && type != PageType::kBTreeInternal) {
+    return Status::Corruption("page " + std::to_string(page) + " is not part of an index");
+  }
+  if (NodeView{guard.data()}.is_leaf()) {
+    if (leaf != nullptr) *leaf = std::move(guard);
+    return std::optional<Step>{};
+  }
+  if (InternalView{guard.data()}.child_count() == 0) {
+    return Status::Corruption("internal node " + std::to_string(page) + " has no children");
+  }
+  choose(guard.data());
+  pool_->AllowUnpinnedReads(guard);
+  return std::optional{step};
 }
 
 Status BPlusTree::DescendToLeaf(std::span<const std::byte> key, std::vector<PathEntry>* path,
                                 page_id_t* leaf_out) const {
   page_id_t current = root_page_id_;
   for (int depth = 0; depth < 64; ++depth) {
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(current, AccessType::kLookup));
-    const NodeView node{guard.data()};
-    if (node.is_leaf()) {
+    SLATE_ASSIGN_OR_RETURN(const auto step, StepDown(current, key, nullptr));
+    if (!step.has_value()) {
       *leaf_out = current;
       return Status::Ok();
     }
-    const InternalView internal{guard.data()};
-    if (internal.child_count() == 0) {
-      return Status::Corruption("internal node " + std::to_string(current) + " has no children");
+    if (path != nullptr) path->push_back(PathEntry{current, step->child_index});
+    current = step->child;
+    // The children of the lowest internal level are leaves: named, not read.
+    if (step->level == 1) {
+      *leaf_out = current;
+      return Status::Ok();
     }
-    const uint16_t child_index = internal.FindChildIndex(key);
-    if (path != nullptr) path->push_back(PathEntry{current, child_index});
-    current = internal.ChildAt(child_index);
   }
   return Status::Corruption("b+tree descent exceeded 64 levels; the tree has a cycle");
 }
@@ -284,17 +301,26 @@ Result<RID> BPlusTree::Lookup(std::span<const std::byte> key) const {
 }
 
 // The descent lets go of each page before taking the next, so the leaf it names
-// may have split, or been the root and become an internal node, by the time it
-// is latched. When it may no longer be the right one, look again with structure
-// changes held off.
+// may have split, been merged away, or been the root and become an internal node
+// by the time it is latched. Structure::changes tells.
 Result<ReadPageGuard> BPlusTree::FindLeaf(std::span<const std::byte> key) const {
-  page_id_t leaf_id = kInvalidPageId;
-  {
-    SLATE_RETURN_IF_ERROR(DescendToLeaf(key, nullptr, &leaf_id));
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageRead(leaf_id, AccessType::kLookup));
-    if (NodeView{guard.data()}.is_leaf() && LeafCoversKey(guard.data(), key)) return guard;
+  for (int descent = 0; descent < kDescents; ++descent) {
+    const uint64_t changes = structure_->changes.load(std::memory_order_acquire);
+    page_id_t current = root_page_id_;
+    for (int depth = 0; depth < 64; ++depth) {
+      ReadPageGuard leaf;
+      const auto step = StepDown(current, key, &leaf);
+      if (step.ok() && step.value().has_value()) {
+        current = step.value()->child;
+        continue;
+      }
+      if (structure_->changes.load(std::memory_order_acquire) != changes) break;
+      if (!step.ok()) return step.status();
+      return leaf;
+    }
   }
-  std::lock_guard structure_lock(*structure_latch_);
+  std::lock_guard structure_lock(structure_->latch);
+  page_id_t leaf_id = kInvalidPageId;
   SLATE_RETURN_IF_ERROR(DescendToLeaf(key, nullptr, &leaf_id));
   return pool_->FetchPageRead(leaf_id, AccessType::kLookup);
 }
@@ -319,38 +345,39 @@ Status BPlusTree::Insert(std::span<const std::byte> key, RID rid) {
   // mutation lands, so nothing can move the key range out from under it.
   //
   // The subtle part is that DescendToLeaf releases each level's read latch as it
-  // moves on, so the leaf it names may have split by the time we latch it. That
-  // is caught below by re-checking the leaf's key range rather than trusting the
-  // descent's answer.
-  {
+  // moves on, so the leaf it names may have split, or have been merged away, by
+  // the time we latch it. That is what Structure::changes is compared for.
+  bool full = false;
+  for (int descent = 0; descent < kDescents && !full; ++descent) {
+    const uint64_t changes = structure_->changes.load(std::memory_order_acquire);
     page_id_t leaf_id = kInvalidPageId;
-    SLATE_RETURN_IF_ERROR(DescendToLeaf(key, nullptr, &leaf_id));
-
-    SLATE_ASSIGN_OR_RETURN(auto guard, pool_->FetchPageWrite(leaf_id, AccessType::kLookup));
-    const NodeView node{guard.data()};
-    if (node.is_leaf() && LeafCoversKey(guard.data(), key)) {
-      LeafPage leaf{guard.mutable_data()};
-      if (leaf.Find(key) != leaf.key_count()) {
-        return Status{StatusCode::kConstraintViolation, "duplicate key in unique index"};
-      }
-      const Status inserted = leaf.Insert(key, rid);
-      if (inserted.ok()) {
-        return LogAndStamp(LogRecord::IndexInsert(txn_ != nullptr ? txn_->txn_id : kInvalidTxnId,
-                                                  txn_ != nullptr ? txn_->prev_lsn : kInvalidLsn,
-                                                  root_page_id(), leaf_id, key, rid),
-                           guard.mutable_data(), leaf_id);
-      }
-      if (inserted.code() != StatusCode::kOutOfRange) return inserted;
+    const Status descended = DescendToLeaf(key, nullptr, &leaf_id);
+    // Not marked as changed yet: it may not be a page of this tree any more.
+    auto latched = descended.ok() ? pool_->FetchPageWrite(leaf_id, AccessType::kLookup)
+                                  : Result<WritePageGuard>{descended};
+    if (structure_->changes.load(std::memory_order_acquire) != changes) continue;
+    if (!latched.ok()) return latched.status();
+    WritePageGuard guard = std::move(latched).value();
+    LeafPage leaf{guard.mutable_data()};
+    if (leaf.Find(key) != leaf.key_count()) {
+      return Status{StatusCode::kConstraintViolation, "duplicate key in unique index"};
     }
-    // Falls through on: leaf full (needs a split), or the leaf no longer covers
-    // this key (it split under us). Both need the structure latch.
+    const Status inserted = leaf.Insert(key, rid);
+    if (inserted.ok()) {
+      return LogAndStamp(LogRecord::IndexInsert(txn_ != nullptr ? txn_->txn_id : kInvalidTxnId,
+                                                txn_ != nullptr ? txn_->prev_lsn : kInvalidLsn,
+                                                root_page_id(), leaf_id, key, rid),
+                         guard.mutable_data(), leaf_id);
+    }
+    if (inserted.code() != StatusCode::kOutOfRange) return inserted;
+    full = true;   // it needs a split, and that the structure latch
   }
 
   // --- pessimistic retry --------------------------------------------------
   //
   // Everything above is released before this is taken. Re-descend under it,
   // because the tree may have changed while the optimistic attempt ran.
-  std::lock_guard structure_lock(*structure_latch_);
+  std::lock_guard structure_lock(structure_->latch);
 
   std::vector<PathEntry> path;
   page_id_t leaf_id = kInvalidPageId;
@@ -529,7 +556,7 @@ Status BPlusTree::Remove(std::span<const std::byte> key) {
   // node's occupancy, which is the same read the optimistic path would have to
   // redo under the lock anyway. Optimistic delete is a later refinement with a
   // smaller payoff than optimistic insert.
-  std::lock_guard structure_lock(*structure_latch_);
+  std::lock_guard structure_lock(structure_->latch);
   std::vector<PathEntry> path;
   page_id_t leaf_id = kInvalidPageId;
   SLATE_RETURN_IF_ERROR(DescendToLeaf(key, &path, &leaf_id));
@@ -768,7 +795,18 @@ IndexIterator BPlusTree::Seek(std::span<const std::byte> key) const {
   auto guard = FindLeaf(key);
   if (!guard.ok()) return IndexIterator{guard.status()};
   const page_id_t leaf_id = guard.value().page_id();
-  const uint16_t index = LeafView{guard.value().data()}.LowerBound(key);
+  const LeafView leaf{guard.value().data()};
+  const uint16_t index = leaf.LowerBound(key);
+  if (index < leaf.key_count()) {   // the usual case, and the page is at hand
+    IndexIterator it;
+    it.tree_ = this;
+    it.page_id_ = leaf_id;
+    it.index_ = index;
+    const auto found = leaf.KeyAt(index);
+    it.key_.assign(found.begin(), found.end());
+    it.rid_ = leaf.RidAt(index);
+    return it;
+  }
   guard.value().Drop();
   return IndexIterator{this, leaf_id, index};
 }
@@ -950,7 +988,7 @@ Result<double> BPlusTree::LeafFillFactor() const {
 
 Status BPlusTree::Validate() const {
   // A split half seen, half not would look like damage.
-  std::lock_guard structure_lock(*structure_latch_);
+  std::lock_guard structure_lock(structure_->latch);
   uint32_t leaf_depth = 0;
   SLATE_RETURN_IF_ERROR(ValidateSubtree(root_page_id_, {}, false, {}, false,
                                         /*expected_level=*/0xFFFF, /*is_root=*/true,

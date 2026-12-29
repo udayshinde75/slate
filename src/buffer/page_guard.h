@@ -97,6 +97,7 @@ class ReadPageGuard {
   [[nodiscard]] bool valid() const noexcept { return guard_.valid(); }
   [[nodiscard]] page_id_t page_id() const noexcept { return guard_.page_id(); }
   [[nodiscard]] std::span<const std::byte> data() const noexcept { return guard_.data(); }
+  [[nodiscard]] Frame* frame() const noexcept { return guard_.frame(); }
 
   void Drop() noexcept {
     if (guard_.valid()) {
@@ -115,7 +116,9 @@ class WritePageGuard {
  public:
   WritePageGuard() = default;
   explicit WritePageGuard(PageGuard guard) : guard_(std::move(guard)) {
-    if (guard_.valid()) guard_.frame()->latch.lock();
+    if (!guard_.valid()) return;
+    guard_.frame()->latch.lock();
+    guard_.frame()->StopUnpinnedReads();
   }
   ~WritePageGuard() { Drop(); }
 

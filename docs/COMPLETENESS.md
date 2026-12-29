@@ -42,8 +42,8 @@ As of version 1.1.0 and the unreleased changes after it. What changed between ve
 - The log of a killed process, cut at many points and recovered each time, with every index compared
   to its table.
 
-- Every order in which the steps of taking and giving up a shared table lock can happen, tried on a
-  model of that code.
+- Every order in which the steps of taking and giving up a shared table lock, and of reading a page
+  without locking it, can happen, tried on models of that code.
 
 The scripts for the last three are in `scripts/checks/`.
 
@@ -60,9 +60,9 @@ windows.
 ## Known limits
 
 - **More threads help little.** Writers to one table take turns. Connections that read by key together
-  manage at most about 1.8 times what one does (4 threads, Apple M2), and less with 8. The B+ tree
-  alone, measured with `btree_concurrency_bench`, is slower with 8 threads than with 1: every lookup
-  locks the same few pages above the leaves, in the page cache and again to read them.
+  manage at most about 1.7 times what one does (4 threads, Apple M2), and less with 8: every
+  statement locks the catalog several times to find its tables, views and indexes. The index is no
+  longer what holds them back; lookups in it alone run 3.5 times as fast on 8 threads as on 1.
 - **A crash can waste space.** Pages that were free, or being freed, are forgotten rather than reused.
   No data is affected.
 - **The log is emptied only when no transaction is open** and it has passed 64 MB. If transactions
