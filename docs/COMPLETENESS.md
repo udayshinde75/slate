@@ -60,9 +60,9 @@ windows.
 ## Known limits
 
 - **More threads help little.** Writers to one table take turns. Connections that read by key together
-  manage at most about 1.7 times what one does (4 threads, Apple M2), and less with 8: every
-  statement locks the catalog several times to find its tables, views and indexes. The index is no
-  longer what holds them back; lookups in it alone run 3.5 times as fast on 8 threads as on 1.
+  manage about 1.7 times what one does with 4 threads and 2.2 times with 8 (Apple M2, which has 4
+  fast cores and 4 slow ones). A scan of a whole table fetches and latches its page again for every
+  row, so several scans of one table get in each other's way.
 - **A crash can waste space.** Pages that were free, or being freed, are forgotten rather than reused.
   No data is affected.
 - **The log is emptied only when no transaction is open** and it has passed 64 MB. If transactions

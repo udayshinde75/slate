@@ -187,7 +187,7 @@ Status Catalog::Bootstrap() {
 }
 
 Result<bool> Catalog::AddMissingSystemTables() {
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   bool any = false;
   for (const SystemTable& spec : kSystemTables) {
     if (tables_.count(spec.oid) != 0) continue;
@@ -501,7 +501,7 @@ Status Catalog::LoadViews() {
 
 Status Catalog::SetConstraints(table_oid_t oid, std::vector<CheckInfo> checks,
                                std::vector<ForeignKeyInfo> foreign_keys, TxnContext* txn) {
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   auto table = tables_.find(oid);
   if (table == tables_.end() || oid < kFirstUserOid) {
     return Status::InvalidArgument("cannot constrain that table");
@@ -538,7 +538,6 @@ Status Catalog::SetConstraints(table_oid_t oid, std::vector<CheckInfo> checks,
 }
 
 std::vector<const ForeignKeyInfo*> Catalog::ReferencesTo(table_oid_t table) {
-  std::shared_lock lock(latch_);
   std::vector<const ForeignKeyInfo*> out;
   for (const auto& [oid, info] : tables_) {
     for (const ForeignKeyInfo& key : info->foreign_keys) {
@@ -549,7 +548,6 @@ std::vector<const ForeignKeyInfo*> Catalog::ReferencesTo(table_oid_t table) {
 }
 
 IndexInfo* Catalog::FindUniqueIndex(table_oid_t table, std::vector<column_id_t> columns) {
-  std::shared_lock lock(latch_);
   std::sort(columns.begin(), columns.end());
   for (const auto& [oid, info] : indexes_) {
     if (info->table_oid != table || !info->is_unique) continue;
@@ -562,7 +560,7 @@ IndexInfo* Catalog::FindUniqueIndex(table_oid_t table, std::vector<column_id_t> 
 
 Status Catalog::CreateView(std::string_view name, std::string_view definition, TxnContext* txn) {
   if (name.empty()) return Status::InvalidArgument("view name cannot be empty");
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   const std::string key = Lower(name);
   if (name_index_.count(key) != 0 || views_.count(key) != 0) {
     return Status::AlreadyExists("'" + std::string{name} + "' already exists");
@@ -582,7 +580,7 @@ Status Catalog::CreateView(std::string_view name, std::string_view definition, T
 }
 
 Status Catalog::DropView(std::string_view name, TxnContext* txn) {
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   auto view = views_.find(Lower(name));
   if (view == views_.end()) return Status::NotFound("no such view: " + std::string{name});
   SLATE_RETURN_IF_ERROR(
@@ -593,13 +591,11 @@ Status Catalog::DropView(std::string_view name, TxnContext* txn) {
 }
 
 const ViewInfo* Catalog::GetView(std::string_view name) {
-  std::shared_lock lock(latch_);
   const auto view = views_.find(Lower(name));
   return view == views_.end() ? nullptr : view->second.get();
 }
 
 std::vector<const ViewInfo*> Catalog::Views() {
-  std::shared_lock lock(latch_);
   std::vector<const ViewInfo*> out;
   for (const auto& [name, view] : views_) out.push_back(view.get());
   std::sort(out.begin(), out.end(),
@@ -614,7 +610,7 @@ Result<IndexInfo*> Catalog::CreateIndex(std::string_view name, table_oid_t table
   if (name.empty()) return Status::InvalidArgument("index name cannot be empty");
   if (key_columns.empty()) return Status::InvalidArgument("an index needs at least one key column");
 
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   if (tables_.find(table) == tables_.end()) {
     return Status::NotFound("no table with oid " + std::to_string(table));
   }
@@ -645,7 +641,7 @@ Result<IndexInfo*> Catalog::CreateIndex(std::string_view name, table_oid_t table
 }
 
 void Catalog::AttachLog(LogManager* log) {
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   log_ = log;
   for (auto& [oid, info] : tables_) {
     if (info->heap) info->heap->set_log(log);
@@ -653,7 +649,6 @@ void Catalog::AttachLog(LogManager* log) {
 }
 
 IndexInfo* Catalog::GetIndex(std::string_view name) {
-  std::shared_lock lock(latch_);
   auto it = index_name_index_.find(Lower(name));
   if (it == index_name_index_.end()) return nullptr;
   auto found = indexes_.find(it->second);
@@ -661,13 +656,11 @@ IndexInfo* Catalog::GetIndex(std::string_view name) {
 }
 
 IndexInfo* Catalog::GetIndex(index_oid_t oid) {
-  std::shared_lock lock(latch_);
   auto found = indexes_.find(oid);
   return found == indexes_.end() ? nullptr : found->second.get();
 }
 
 std::vector<IndexInfo*> Catalog::GetTableIndexes(table_oid_t table) {
-  std::shared_lock lock(latch_);
   std::vector<IndexInfo*> out;
   for (const auto& [oid, info] : indexes_) {
     if (info->table_oid == table) out.push_back(info.get());
@@ -702,7 +695,7 @@ Status Catalog::DropIndexLocked(index_oid_t oid, TxnContext* txn) {
 }
 
 Status Catalog::DropIndex(std::string_view name, TxnContext* txn) {
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   auto found = index_name_index_.find(Lower(name));
   if (found == index_name_index_.end()) {
     return Status::NotFound("no such index: " + std::string{name});
@@ -713,7 +706,7 @@ Status Catalog::DropIndex(std::string_view name, TxnContext* txn) {
 }
 
 Status Catalog::Reload() {
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   name_index_.clear();
   tables_.clear();
   index_name_index_.clear();
@@ -752,7 +745,7 @@ Result<TableInfo*> Catalog::CreateTable(std::string_view name, const Schema& sch
     return Status::InvalidArgument("'" + std::string{name} + "' is a reserved system table");
   }
 
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   if (name_index_.count(Lower(name)) != 0 || views_.count(Lower(name)) != 0) {
     return Status::AlreadyExists("table '" + std::string{name} + "' already exists");
   }
@@ -796,7 +789,7 @@ Status Catalog::RenameTable(table_oid_t oid, std::string_view name, TxnContext* 
   if (IsSystemTable(name)) {
     return Status::InvalidArgument("'" + std::string{name} + "' is a reserved system table");
   }
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   auto table = tables_.find(oid);
   if (table == tables_.end() || IsSystemTable(table->second->name)) {
     return Status::InvalidArgument("cannot rename that table");
@@ -816,7 +809,7 @@ Status Catalog::RenameTable(table_oid_t oid, std::string_view name, TxnContext* 
 }
 
 Status Catalog::RenameColumns(table_oid_t oid, const Schema& schema, TxnContext* txn) {
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
   auto table = tables_.find(oid);
   if (table == tables_.end() || IsSystemTable(table->second->name) ||
       schema.column_count() != table->second->schema.column_count()) {
@@ -834,7 +827,7 @@ Status Catalog::DropTable(std::string_view name, TxnContext* txn) {
   if (IsSystemTable(name)) {
     return Status::InvalidArgument("cannot drop system table '" + std::string{name} + "'");
   }
-  std::unique_lock lock(latch_);
+  std::lock_guard lock(change_latch_);
 
   auto indexed = name_index_.find(Lower(name));
   if (indexed == name_index_.end()) {
@@ -869,26 +862,19 @@ Status Catalog::DropTable(std::string_view name, TxnContext* txn) {
 // ---------------------------------------------------------------------------
 // Lookup
 // ---------------------------------------------------------------------------
-TableInfo* Catalog::FindLocked(std::string_view name) const {
+TableInfo* Catalog::GetTable(std::string_view name) {
   auto it = name_index_.find(Lower(name));
   if (it == name_index_.end()) return nullptr;
   auto table = tables_.find(it->second);
   return table == tables_.end() ? nullptr : table->second.get();
 }
 
-TableInfo* Catalog::GetTable(std::string_view name) {
-  std::shared_lock lock(latch_);
-  return FindLocked(name);
-}
-
 TableInfo* Catalog::GetTable(table_oid_t oid) {
-  std::shared_lock lock(latch_);
   auto it = tables_.find(oid);
   return it == tables_.end() ? nullptr : it->second.get();
 }
 
 std::vector<std::string> Catalog::TableNames() const {
-  std::shared_lock lock(latch_);
   std::vector<std::string> names;
   names.reserve(tables_.size());
   for (const auto& [oid, info] : tables_) names.push_back(info->name);
@@ -897,7 +883,6 @@ std::vector<std::string> Catalog::TableNames() const {
 }
 
 size_t Catalog::table_count() const {
-  std::shared_lock lock(latch_);
   return tables_.size();
 }
 

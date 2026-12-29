@@ -42,7 +42,7 @@
 
 #include <atomic>
 #include <memory>
-#include <shared_mutex>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -143,6 +143,13 @@ struct DdlChanges {
   size_t renames = 0;   // and other changes that move no storage but have to be undone
 };
 
+// Any number of threads may look things up at once, and take no lock to do it.
+// But nothing may be looked up while something is changed (by DDL, Reload or
+// AttachLog), and what a lookup returned must not be used after that either.
+//
+// Keeping the two apart is up to the caller. A SQL statement locks kSysTablesOid
+// until its transaction ends, shared, or exclusively for DDL, and all of the
+// catalog with it. Several threads may make changes; those take turns by themselves.
 class Catalog {
  public:
   // Bootstraps a fresh database or loads an existing one, deciding by whether
@@ -249,12 +256,11 @@ class Catalog {
   Status DeleteRows(table_oid_t system, column_id_t key, uint32_t oid, TxnContext* txn);
   Status DropIndexLocked(index_oid_t oid, TxnContext* txn);
   Status FreeTablePages(page_id_t first_page);
-  [[nodiscard]] TableInfo* FindLocked(std::string_view name) const;
 
   BufferPoolManager* pool_ = nullptr;
   DiskManager* disk_ = nullptr;
 
-  mutable std::shared_mutex latch_;  // read-mostly: DDL is rare, lookups are not
+  std::mutex change_latch_;   // held by whoever changes what follows; not by lookups
   std::unordered_map<std::string, table_oid_t> name_index_;  // key is lowercased
   std::unordered_map<table_oid_t, std::unique_ptr<TableInfo>> tables_;
   std::unordered_map<std::string, index_oid_t> index_name_index_;   // key is lowercased
