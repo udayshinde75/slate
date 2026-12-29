@@ -10,9 +10,10 @@
 // than a scan over equal keys, and a lookup on the user key becomes a prefix
 // scan. That is why this class can insist on unique keys.
 //
-// PHASE 5 IS SINGLE-THREADED. Concurrency -- latch crabbing, then optimistic
-// descent, then the B-link tree -- is phase 8. The node header already reserves
-// right_link and high_key_len for it.
+// Threads may share a tree object. Lookups and most inserts latch only the leaf;
+// splits, merges and removals go one at a time. Two objects opened on the same
+// index know nothing of each other's splits and merges, so whoever changes an
+// index that others have open must keep them out, as SQL's table locks do.
 #pragma once
 
 #include <slate/config.h>
@@ -29,6 +30,7 @@
 
 #include "key_codec.h"
 
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -97,7 +99,7 @@ class BPlusTree {
   // Written out because std::atomic is not movable. Relaxed throughout: a tree
   // being moved is not concurrently in use.
   BPlusTree(BPlusTree&& other) noexcept
-      : structure_latch_(std::move(other.structure_latch_)),
+      : structure_(std::move(other.structure_)),
         log_(other.log_),
         txn_(other.txn_),
         pool_(other.pool_),
@@ -215,8 +217,17 @@ class BPlusTree {
   //
   // Held by pointer so BPlusTree stays movable: a mutex member is not, and
   // Create() returns Result<BPlusTree> by value.
-  std::unique_ptr<std::recursive_mutex> structure_latch_ =
-      std::make_unique<std::recursive_mutex>();
+  struct Structure {
+    std::recursive_mutex latch;
+    // Splits and merges so far. Counted while all their pages are latched and
+    // none has changed yet, so a descent during which this stayed the same has
+    // arrived at the right leaf. One that finds it different starts again: keys
+    // may have moved to either side, or the leaf may no longer be in the tree.
+    std::atomic<uint64_t> changes{0};
+  };
+  std::unique_ptr<Structure> structure_ = std::make_unique<Structure>();
+  // How often a descent starts again before it holds structure changes off.
+  static constexpr int kDescents = 4;
 
   LogManager* log_ = nullptr;
   TxnContext* txn_ = nullptr;
@@ -226,9 +237,16 @@ class BPlusTree {
     uint16_t child_index;
   };
 
-  // True when this leaf still owns `key` after an unlatched descent.
-  [[nodiscard]] bool LeafCoversKey(std::span<const std::byte> page,
-                                   std::span<const std::byte> key) const;
+  // Where a descent for some key goes from an internal node.
+  struct Step {
+    page_id_t child = kInvalidPageId;
+    uint16_t child_index = 0;
+    uint16_t level = 0;   // of the node, not of the child
+  };
+  // One level down from `page`, or nothing if it is a leaf. Then `leaf`, unless
+  // null, receives the page, read-latched.
+  Result<std::optional<Step>> StepDown(page_id_t page, std::span<const std::byte> key,
+                                       ReadPageGuard* leaf) const;
 
   Status DescendToLeaf(std::span<const std::byte> key, std::vector<PathEntry>* path,
                        page_id_t* leaf_out) const;

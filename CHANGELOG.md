@@ -8,6 +8,14 @@
   the thread that writes them to disk.
 - **Reading by key is faster**: about 2.1 times on one connection and 3.8 times on four (Apple M2).
   Statements that only read a table no longer queue up to lock it.
+- **Index lookups no longer get slower with more threads.** Eight threads used to manage 0.4 times
+  what one did, and now manage 3.5 times. Reading many rows on eight connections is about twice as
+  fast.
+
+### Fixed
+
+- Threads sharing one `BPlusTree` object could miss a key, or lose an insert, while another thread
+  merged pages. SQL was never affected: a statement that changes a table locks all of it.
 
 The file format is unchanged.
 

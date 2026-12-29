@@ -52,6 +52,7 @@ add_library(slate::storage ALIAS slate_storage)
 # ---------------------------------------------------------------------------
 add_library(slate_buffer STATIC
   buffer/buffer_pool_manager.cpp
+  buffer/read_marks.cpp
   buffer/replacer/replacer.cpp
   buffer/replacer/lru_replacer.cpp
   buffer/replacer/clock_replacer.cpp

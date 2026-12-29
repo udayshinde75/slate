@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -32,7 +33,7 @@ namespace slate {
 
 struct BufferPoolOptions {
   size_t pool_bytes = 64ull << 20;
-  size_t num_shards = 0;              // 0 => next power of two >= hardware_concurrency
+  size_t num_shards = 0;              // 0 => by the number of cores and frames; see Create
   ReplacerPolicy policy = ReplacerPolicy::kLruK;
   size_t lru_k = 2;
   uint64_t correlated_period = 8;     // LRU-K damping, in logical ticks
@@ -91,6 +92,9 @@ class BufferPoolShard {
   // write-ahead rule. Releases and reacquires the latch around the I/O.
   Status FlushFrameLocked(std::unique_lock<std::mutex>& lock, Frame& frame);
 
+  // Precondition: latch held. The frame to reuse, or nothing if all are pinned.
+  std::optional<frame_id_t> PickVictim();
+
   DiskManager* disk_;
   LogFlushInterface* log_ = nullptr;
 
@@ -117,6 +121,39 @@ class BufferPoolManager {
   Result<PageGuard>      FetchPage(page_id_t, AccessType = AccessType::kUnknown);
   Result<ReadPageGuard>  FetchPageRead(page_id_t, AccessType = AccessType::kUnknown);
   Result<WritePageGuard> FetchPageWrite(page_id_t, AccessType = AccessType::kUnknown);
+
+  // Calls `read` with the bytes of `page_id`, without pinning or latching it, and
+  // returns true; or returns false if that is not possible just now, and then
+  // FetchPageRead has to do. For pages that many threads read all the time.
+  //
+  // `read` must be short, must not throw, and must neither use the pool nor wait
+  // for anything: whoever wants to change the page is waiting for it. It must not
+  // look at the page header either, which is sealed whenever the page is written.
+  template <class Read>
+  [[nodiscard]] bool TryReadUnpinned(page_id_t page_id, Read&& read) const {
+    const size_t first = UnpinnedBucket(page_id);
+    for (size_t i = first; i < first + kUnpinnedWays; ++i) {
+      Frame* frame = unpinned_[i].load(std::memory_order_acquire);
+      if (frame == nullptr || frame->readable_as.load(std::memory_order_relaxed) != page_id) {
+        continue;
+      }
+      ReadMarks::Mark* mark = ReadMarks::Mine();
+      if (mark == nullptr) return false;
+      mark->store(frame, std::memory_order_seq_cst);
+      const bool readable = frame->readable_as.load(std::memory_order_seq_cst) == page_id;
+      if (readable) {
+        if (frame->spared.load(std::memory_order_relaxed) != Frame::kSpared) {
+          frame->spared.store(Frame::kSpared, std::memory_order_relaxed);
+        }
+        read(std::span<const std::byte>{frame->data});
+      }
+      mark->store(nullptr, std::memory_order_release);
+      return readable;
+    }
+    return false;
+  }
+  // Lets the page be read that way until somebody changes or evicts it.
+  void AllowUnpinnedReads(const ReadPageGuard& guard);
 
   // Allocates a page on disk and returns it already pinned, without the
   // round-trip of writing it and reading it straight back.
@@ -154,12 +191,19 @@ class BufferPoolManager {
  private:
   BufferPoolManager() = default;
   [[nodiscard]] BufferPoolShard& ShardFor(page_id_t page_id) const;
+  [[nodiscard]] size_t UnpinnedBucket(page_id_t page_id) const noexcept;
 
   DiskManager* disk_ = nullptr;
   AlignedSlab slab_;
   std::vector<std::unique_ptr<BufferPoolShard>> shards_;
   size_t shard_mask_ = 0;
   size_t num_frames_ = 0;
+
+  // Finds the frame of a page that may be read unpinned: a page's bucket is
+  // kUnpinnedWays entries long. Only a hint. An entry may be out of date, and
+  // Frame::readable_as says so.
+  static constexpr size_t kUnpinnedWays = 4;
+  std::vector<std::atomic<Frame*>> unpinned_;
 
   LogFlushInterface* log_flush_ = nullptr;
   struct PendingFree {

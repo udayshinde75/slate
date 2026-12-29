@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace slate {
@@ -549,6 +551,79 @@ TEST_F(BPlusTreeTest, DeletedPagesReturnToTheFreeList) {
   EXPECT_LT(pages_after, pages_before);
   EXPECT_GT(disk_->CountFreeList().value(), free_before)
       << "merged and collapsed pages were leaked instead of freed";
+}
+
+// ===========================================================================
+// Many threads
+// ===========================================================================
+// Every tenth key stays. Those around them come and go, which splits and merges
+// pages all the time, and none of the ones that stay may ever be missed.
+TEST_F(BPlusTreeTest, ConcurrentLookupsFindEveryKeyWhilePagesSplitAndMerge) {
+  constexpr int64_t kKeys = 6000;
+  for (int64_t k = 0; k < kKeys; k += 10) ASSERT_TRUE(Ins(k).ok());
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> missed{0}, failed{0}, lookups{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 2; ++t) {   // each with keys of its own
+    threads.emplace_back([&, t] {
+      for (int round = 0; round < 4; ++round) {
+        for (int64_t k = 0; k < kKeys; ++k) {
+          if (k % 10 != 0 && k % 2 == t && !Ins(k).ok()) ++failed;
+        }
+        for (int64_t k = 0; k < kKeys; ++k) {
+          if (k % 10 != 0 && k % 2 == t && !Del(k).ok()) ++failed;
+        }
+      }
+      stop = true;
+    });
+  }
+  for (int t = 0; t < 6; ++t) {
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(static_cast<uint64_t>(t) + 1);
+      while (!stop) {
+        const int64_t k = static_cast<int64_t>(rng() % (kKeys / 10)) * 10;
+        const auto found = Get(k);
+        if (!found.ok() || !(found.value() == Rid(k))) ++missed;
+        ++lookups;
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(missed, 0) << "of " << lookups << " lookups";
+  EXPECT_EQ(failed, 0);
+  ASSERT_TRUE(tree_->Validate().ok()) << tree_->Validate().ToString();
+  EXPECT_EQ(pool_->pinned_count(), 0u);
+}
+
+TEST_F(BPlusTreeTest, ConcurrentLookupsWhileTheCacheIsTooSmall) {
+  constexpr int64_t kKeys = 40000;
+  for (int64_t k = 0; k < kKeys; ++k) ASSERT_TRUE(Ins(k).ok());
+  ASSERT_TRUE(pool_->FlushAll().ok());
+  BufferPoolOptions options;
+  options.pool_bytes = 32 * kPageSize;
+  options.num_shards = 2;
+  auto small = BufferPoolManager::Create(disk_.get(), options).value();
+  BPlusTree tree = BPlusTree::Open(small.get(), tree_->root_page_id(), key_schema_);
+  ASSERT_GT(tree.CountPages().value(), 64u);
+
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(static_cast<uint64_t>(t) + 1);
+      for (int i = 0; i < 1500; ++i) {
+        const auto k = static_cast<int64_t>(rng() % kKeys);
+        const auto found = tree.Lookup(Key(k));
+        if (!found.ok() || !(found.value() == Rid(k))) ++wrong;
+        const IndexIterator at = tree.Seek(Key(k));
+        if (at.AtEnd() || !(at.rid() == Rid(k))) ++wrong;
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(wrong, 0);
+  EXPECT_EQ(small->pinned_count(), 0u);
 }
 
 }  // namespace

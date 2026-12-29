@@ -5,6 +5,7 @@
 #include "storage/page/page_layout.h"
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <random>
 #include <set>
@@ -347,6 +348,179 @@ TEST_F(BufferPoolTest, EveryPolicyProducesCorrectResults) {
           << ReplacerPolicyName(policy) << " lost page " << ids[i];
     }
   }
+}
+
+TEST_F(BufferPoolTest, APageSomeoneStillReadsIsFreedLater) {
+  MakePool(8);
+  const page_id_t id = pool_->NewPage().value().page_id();
+  {
+    auto reader = pool_->FetchPageRead(id);
+    ASSERT_TRUE(reader.ok());
+    EXPECT_TRUE(pool_->DeletePageAfter(id, kInvalidLsn).ok());
+    EXPECT_NE(pool_->NewPage().value().page_id(), id) << "still being read";
+  }
+  EXPECT_EQ(pool_->NewPage().value().page_id(), id) << "nobody reads it now";
+}
+
+// ===========================================================================
+// Reading without a pin or a latch
+// ===========================================================================
+class UnpinnedReadTest : public BufferPoolTest {
+ protected:
+  page_id_t NewPageWith(uint8_t value) {
+    const page_id_t id = pool_->NewPage().value().page_id();
+    Stamp(id, value);
+    return id;
+  }
+  void Allow(page_id_t id) { pool_->AllowUnpinnedReads(pool_->FetchPageRead(id).value()); }
+  // The byte every page's body is filled with, or -1 if it cannot be read so.
+  int Read(page_id_t id) {
+    int value = -1;
+    (void)pool_->TryReadUnpinned(id, [&](std::span<const std::byte> bytes) {
+      value = std::to_integer<int>(bytes[PageHeader::kSize]);
+      if (std::to_integer<int>(bytes[kPageSize - 1]) != value) value = -2;   // torn
+    });
+    return value;
+  }
+};
+
+TEST_F(UnpinnedReadTest, OnlyWhenAllowedAndUntilThePageIsWritten) {
+  MakePool(16);
+  const page_id_t id = NewPageWith(7);
+  EXPECT_EQ(Read(id), -1) << "nobody allowed it";
+  Allow(id);
+  EXPECT_EQ(Read(id), 7);
+  EXPECT_EQ(pool_->pinned_count(), 0u);
+
+  Stamp(id, 8);
+  EXPECT_EQ(Read(id), -1) << "a writer ends it";
+  Allow(id);
+  EXPECT_EQ(Read(id), 8);
+
+  ASSERT_TRUE(pool_->DeletePage(id).ok());
+  EXPECT_EQ(Read(id), -1) << "the page is gone";
+}
+
+TEST_F(UnpinnedReadTest, AWriterWaitsForTheReader) {
+  MakePool(16);
+  const page_id_t id = NewPageWith(1);
+  Allow(id);
+  std::atomic<bool> reading{false}, finish{false}, written{false};
+  std::thread reader([&] {
+    EXPECT_TRUE(pool_->TryReadUnpinned(id, [&](std::span<const std::byte> bytes) {
+      reading = true;
+      while (!finish) std::this_thread::yield();
+      EXPECT_EQ(bytes[kPageSize - 1], std::byte{1});
+    }));
+  });
+  while (!reading) std::this_thread::yield();
+  std::thread writer([&] {
+    Stamp(id, 2);
+    written = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(written);
+  finish = true;
+  reader.join();
+  writer.join();
+  EXPECT_TRUE(Reads(id, 2));
+}
+
+// The replacer never hears of these reads, and would take the busiest page for
+// one that nobody wants.
+TEST_F(UnpinnedReadTest, APageInUseIsNotEvicted) {
+  for (auto policy : {ReplacerPolicy::kLru, ReplacerPolicy::kClock, ReplacerPolicy::kLruK}) {
+    MakePool(8, 1, policy);
+    const page_id_t busy = NewPageWith(1);
+    std::vector<page_id_t> others;
+    for (int i = 0; i < 30; ++i) others.push_back(NewPageWith(2));
+    Allow(busy);
+    for (int round = 0; round < 10; ++round) {
+      for (const page_id_t other : others) {
+        ASSERT_EQ(Read(busy), 1) << ReplacerPolicyName(policy);
+        ASSERT_TRUE(pool_->FetchPage(other, AccessType::kLookup).ok());
+      }
+    }
+    // Once nobody reads it, it goes like any other, and its frame is reused.
+    for (int round = 0; round < 10; ++round) {
+      for (const page_id_t other : others) (void)pool_->FetchPage(other, AccessType::kLookup);
+    }
+    EXPECT_EQ(Read(busy), -1) << ReplacerPolicyName(policy);
+    EXPECT_TRUE(Reads(busy, 1));
+  }
+}
+
+TEST_F(UnpinnedReadTest, EveryFrameBeingSparedStillLeavesOneToReuse) {
+  MakePool(4);
+  std::vector<page_id_t> ids;
+  for (uint8_t i = 0; i < 4; ++i) ids.push_back(NewPageWith(i));
+  for (const page_id_t id : ids) {
+    Allow(id);
+    ASSERT_GE(Read(id), 0);
+  }
+  EXPECT_TRUE(Reads(NewPageWith(9), 9));
+  for (uint8_t i = 0; i < 4; ++i) EXPECT_TRUE(Reads(ids[i], i));
+}
+
+TEST_F(UnpinnedReadTest, MoreThreadsThanMarksFallBack) {
+  MakePool(16);
+  const page_id_t id = NewPageWith(5);
+  Allow(id);
+  constexpr int kThreads = 300;
+  std::atomic<int> tried{0}, read{0}, wrong{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&] {
+      const int value = Read(id);
+      if (value == 5) ++read;
+      else if (value != -1) ++wrong;
+      ++tried;
+      while (tried < kThreads) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(wrong, 0);
+  EXPECT_GT(read, 100);
+  EXPECT_LT(read, kThreads);
+  EXPECT_EQ(Read(id), 5) << "marks of finished threads can be used again";
+}
+
+// Readers without a pin, readers with one, writers and evictions, all at once.
+TEST_F(UnpinnedReadTest, ConcurrentWritersAndEvictionsNeverShowATornPage) {
+  MakePool(24, 2);
+  constexpr size_t kPages = 40;
+  std::vector<page_id_t> ids;
+  for (size_t i = 0; i < kPages; ++i) ids.push_back(NewPageWith(static_cast<uint8_t>(i)));
+
+  std::atomic<int> wrong{0}, unpinned{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(static_cast<uint64_t>(t) + 1);
+      for (int i = 0; i < 6000; ++i) {
+        // Mostly a few pages, so that these are also written while being read.
+        const size_t page = rng() % 4 != 0 ? rng() % 4 : rng() % kPages;
+        if (rng() % 16 == 0) {
+          // The page's number in the low bits; what else is in there changes.
+          Stamp(ids[page], static_cast<uint8_t>(page + (rng() % 6) * kPages));
+          continue;
+        }
+        int value = Read(ids[page]);
+        if (value >= 0) ++unpinned;
+        if (value == -1) {
+          auto guard = pool_->FetchPageRead(ids[page]);
+          if (!guard.ok()) continue;
+          pool_->AllowUnpinnedReads(guard.value());
+          value = std::to_integer<int>(guard.value().data()[kPageSize - 1]);
+        }
+        if (value < 0 || static_cast<size_t>(value) % kPages != page) ++wrong;
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(wrong, 0);
+  EXPECT_GT(unpinned, 0);
+  EXPECT_EQ(pool_->pinned_count(), 0u);
 }
 
 }  // namespace
