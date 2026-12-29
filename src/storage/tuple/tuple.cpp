@@ -246,7 +246,7 @@ Status TupleRef::Validate(const Schema& schema) const {
   return Status::Ok();
 }
 
-std::string Tuple::ToString(const Schema& schema) const {
+std::string TupleRef::ToString(const Schema& schema) const {
   std::string out = "(";
   const auto n = static_cast<column_id_t>(schema.column_count());
   for (column_id_t i = 0; i < n; ++i) {

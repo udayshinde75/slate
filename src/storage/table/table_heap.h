@@ -11,7 +11,9 @@
 #include "../page/slotted_page.h"
 #include "../tuple/tuple.h"
 
+#include <array>
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -38,6 +40,10 @@ class TableHeap;
 
 // Forward-only scan over every live tuple.
 //
+// Works from a copy of the page it is on, so it pins and latches each page once,
+// not once per row, and holds neither between rows. What the caller does to the
+// table meanwhile shows up from the next page on.
+//
 // Iterates page ids numerically within a page chain rather than following a
 // per-tuple pointer, so a future prefetching scan (phase 3b, once the catalog
 // can store extents) is a change of one loop rather than a redesign.
@@ -47,7 +53,8 @@ class TableIterator {
 
   [[nodiscard]] bool AtEnd() const noexcept { return !rid_.IsValid(); }
   [[nodiscard]] const RID& rid() const noexcept { return rid_; }
-  [[nodiscard]] const Tuple& tuple() const noexcept { return tuple_; }
+  // Points into the iterator: gone once it advances.
+  [[nodiscard]] TupleRef tuple() const noexcept { return tuple_; }
   [[nodiscard]] const Status& status() const noexcept { return status_; }
 
   TableIterator& operator++();
@@ -57,11 +64,20 @@ class TableIterator {
  private:
   friend class TableHeap;
   TableIterator(const TableHeap* heap, RID start, Status lock_status);
-  void Advance(bool from_current);
+  // Moves to the first row at or after rid_.
+  void FindRow();
+  Status CopyPage(page_id_t page_id);
+  // Reads the row that rid_ was forwarded to. False if it is gone.
+  Result<bool> ReadForwarded();
+  void Fail(Status status);
+
+  using PageCopy = std::array<std::byte, kPageSize>;
 
   const TableHeap* heap_ = nullptr;
   RID rid_{};
-  Tuple tuple_;
+  std::unique_ptr<PageCopy> page_;   // the page rid_ is on
+  Tuple forwarded_;                  // that row, if it lives on another page
+  TupleRef tuple_;                   // into one of those two
   Status status_;
 };
 

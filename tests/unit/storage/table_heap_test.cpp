@@ -2,11 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace slate {
@@ -54,7 +56,7 @@ class TableHeapTest : public ::testing::Test {
     EXPECT_TRUE(t.ok()) << t.status().ToString();
     return std::move(t).value();
   }
-  std::pair<int32_t, std::string> Read(const Tuple& t) {
+  std::pair<int32_t, std::string> Read(TupleRef t) {
     return {t.GetValue(*schema_, 0).value().AsInteger(),
             std::string{t.GetValue(*schema_, 1).value().AsString()}};
   }
@@ -251,6 +253,126 @@ TEST_F(TableHeapTest, SurvivesReopen) {
 
 // Model-based: mirror the heap against a std::map keyed on RID and require
 // agreement after thousands of mixed operations.
+TEST_F(TableHeapTest, AScanFetchesEachPageOnce) {
+  for (int32_t i = 0; i < 2000; ++i) ASSERT_TRUE(heap_->InsertTuple(Row(i, "row")).ok());
+  const uint32_t pages = heap_->CountPages().value();
+  ASSERT_GT(pages, 5u);
+  const auto fetches = [&] { return pool_->stats().hits + pool_->stats().misses; };
+  const uint64_t before = fetches();
+  EXPECT_EQ(heap_->CountTuples().value(), 2000u);
+  EXPECT_EQ(fetches() - before, pages);
+}
+
+// The scan holds nothing between rows: each change below would otherwise wait for
+// the scan's own latch, for ever.
+TEST_F(TableHeapTest, TheTableCanChangeUnderAnOpenScan) {
+  std::map<int32_t, RID> rids;
+  for (int32_t i = 0; i < 600; ++i) {
+    auto rid = heap_->InsertTuple(Row(i, "row"));
+    ASSERT_TRUE(rid.ok());
+    rids[i] = rid.value();
+  }
+  std::set<int32_t> seen;
+  auto it = heap_->Begin();
+  for (; it != heap_->End(); ++it) {
+    const auto [id, name] = Read(it.tuple());
+    EXPECT_TRUE(seen.insert(id).second) << id << " twice";
+    EXPECT_EQ(it.rid(), rids[id]);
+    // Rewrites the row just read, some of them so long that they have to move,
+    // and what it read stays readable.
+    ASSERT_TRUE(heap_->UpdateTuple(it.rid(), Row(id, std::string(id % 3 == 0 ? 400 : 2, 'x'))).ok());
+    EXPECT_EQ(Read(it.tuple()).second, name);
+  }
+  ASSERT_TRUE(it.status().ok()) << it.status().ToString();
+  EXPECT_EQ(seen.size(), 600u);
+
+  // Deleting as it goes, forwarded rows included.
+  size_t deleted = 0;
+  auto second = heap_->Begin();
+  for (; second != heap_->End(); ++second) {
+    const auto [id, name] = Read(second.tuple());
+    EXPECT_EQ(name, std::string(id % 3 == 0 ? 400 : 2, 'x')) << id;
+    ASSERT_TRUE(heap_->DeleteTuple(second.rid()).ok());
+    ++deleted;
+  }
+  ASSERT_TRUE(second.status().ok()) << second.status().ToString();
+  EXPECT_EQ(deleted, 600u);
+  EXPECT_EQ(heap_->CountTuples().value(), 0u);
+}
+
+// A scan on its way through a page meets a forwarded row that has gone since.
+TEST_F(TableHeapTest, ForwardedRowDeletedAfterItsPageWasCopied) {
+  std::vector<RID> rids;
+  for (int32_t i = 0; i < 40; ++i) {
+    auto rid = heap_->InsertTuple(Row(i, std::string(150, 'a')));
+    ASSERT_TRUE(rid.ok());
+    rids.push_back(rid.value());
+  }
+  ASSERT_EQ(rids[0].page_id, rids[4].page_id);
+  for (const int i : {2, 3, 4}) {
+    ASSERT_TRUE(heap_->UpdateTuple(rids[i], Row(i, std::string(3000, 'b'))).ok());
+  }
+  auto it = heap_->Begin();
+  ASSERT_EQ(Read(it.tuple()).first, 0);
+  ASSERT_TRUE(heap_->DeleteTuple(rids[2]).ok());
+  ASSERT_TRUE(heap_->UpdateTuple(rids[3], Row(3, std::string(3500, 'c'))).ok());
+
+  std::vector<std::pair<int32_t, char>> rest;
+  for (++it; it != heap_->End() && it.rid().page_id == rids[0].page_id && rest.size() < 3; ++it) {
+    const auto [id, name] = Read(it.tuple());
+    rest.emplace_back(id, name[0]);
+  }
+  ASSERT_TRUE(it.status().ok()) << it.status().ToString();
+  EXPECT_EQ(rest, (std::vector<std::pair<int32_t, char>>{{1, 'a'}, {3, 'c'}, {4, 'b'}}));
+}
+
+// READ UNCOMMITTED scans take no table lock. They may see old rows or new ones,
+// but every row that is there all along exactly once, and never half of one.
+TEST_F(TableHeapTest, ConcurrentScansWhileRowsMove) {
+  constexpr int32_t kRows = 300;
+  const auto text = [](int32_t id, size_t length) {
+    return std::string(length, static_cast<char>('a' + id % 26));
+  };
+  std::vector<RID> rids;
+  for (int32_t i = 0; i < kRows; ++i) {
+    auto rid = heap_->InsertTuple(Row(i, text(i, 20)));
+    ASSERT_TRUE(rid.ok());
+    rids.push_back(rid.value());
+  }
+  std::atomic<bool> stop{false};
+  std::atomic<int> wrong{0}, scans{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&] {
+      while (!stop) {
+        std::vector<int> seen(kRows, 0);
+        auto it = heap_->Begin();
+        for (; it != heap_->End(); ++it) {
+          const auto [id, name] = Read(it.tuple());
+          if (name != text(id, name.size())) ++wrong;
+          if (id < kRows) ++seen[static_cast<size_t>(id)];
+        }
+        if (!it.status().ok()) ++wrong;
+        for (const int n : seen) wrong += n != 1;
+        ++scans;
+      }
+    });
+  }
+  std::mt19937_64 rng(7);
+  for (int i = 0; i < 6000 || scans < 20; ++i) {
+    const auto id = static_cast<int32_t>(rng() % kRows);
+    const Status moved = heap_->UpdateTuple(rids[static_cast<size_t>(id)],
+                                            Row(id, text(id, 1 + rng() % 300)));
+    if (!moved.ok()) ++wrong;
+    // One that comes and goes, so that slots change hands.
+    auto extra = heap_->InsertTuple(Row(kRows + 1, text(kRows + 1, rng() % 200)));
+    if (!extra.ok() || !heap_->DeleteTuple(extra.value()).ok()) ++wrong;
+  }
+  stop = true;
+  for (auto& reader : readers) reader.join();
+  EXPECT_EQ(wrong, 0);
+}
+
 TEST_F(TableHeapTest, RandomisedAgreesWithModel) {
   std::map<RID, std::pair<int32_t, std::string>> model;
   std::vector<RID> live;

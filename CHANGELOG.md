@@ -13,6 +13,9 @@
   fast.
 - **Finding a table, view or index takes no lock of its own.** Every statement locks the whole catalog
   first anyway. Reading by key on eight connections is about 1.4 times as fast for it.
+- **Reading a whole table is about twice as fast.** A scan fetches each page once instead of once for
+  every row, and reuses the memory of rows it has finished with. Scans on several connections no longer
+  hold each other up at every row.
 
 ### Fixed
 

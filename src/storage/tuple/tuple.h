@@ -109,6 +109,8 @@ class TupleRef {
   // on every decode of untrusted bytes, which is what makes page fuzzing safe.
   [[nodiscard]] Status Validate(const Schema& schema) const;
 
+  [[nodiscard]] std::string ToString(const Schema& schema) const;
+
  private:
   std::span<const std::byte> bytes_;
 };
@@ -136,7 +138,7 @@ class Tuple {
   [[nodiscard]] TupleHeader header() const noexcept { return ref().header(); }
   void SetHeader(const TupleHeader& h) { h.Encode(bytes_); }
 
-  [[nodiscard]] std::string ToString(const Schema& schema) const;
+  [[nodiscard]] std::string ToString(const Schema& s) const { return ref().ToString(s); }
 
  private:
   std::vector<std::byte> bytes_;

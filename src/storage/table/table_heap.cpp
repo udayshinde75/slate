@@ -2,6 +2,8 @@
 
 #include "../../common/macros.h"
 
+#include <cstring>
+
 namespace slate {
 
 Result<TableHeap> TableHeap::Create(BufferPoolManager* pool, LogManager* log, TxnContext* txn) {
@@ -361,32 +363,66 @@ TableIterator::TableIterator(const TableHeap* heap, RID start, Status lock_statu
     rid_ = RID{};   // an unlocked scan yields nothing; status() explains why
     return;
   }
-  Advance(/*from_current=*/true);
+  if (heap_ == nullptr || rid_.page_id == kInvalidPageId) {
+    rid_ = RID{};
+    return;
+  }
+  if (Status s = CopyPage(rid_.page_id); !s.ok()) {
+    Fail(std::move(s));
+    return;
+  }
+  FindRow();
 }
 
 TableIterator& TableIterator::operator++() {
   if (!AtEnd()) {
     ++rid_.slot_id;
-    Advance(/*from_current=*/true);
+    FindRow();
   }
   return *this;
 }
 
-void TableIterator::Advance(bool from_current) {
-  (void)from_current;
-  if (heap_ == nullptr) {
-    rid_ = RID{};
-    return;
-  }
+void TableIterator::Fail(Status status) {
+  status_ = std::move(status);
+  rid_ = RID{};
+}
 
-  while (rid_.page_id != kInvalidPageId) {
-    auto guard = heap_->pool()->FetchPageRead(rid_.page_id, AccessType::kScan);
-    if (!guard.ok()) {
-      status_ = std::move(guard).status();
-      rid_ = RID{};
-      return;
-    }
-    ConstSlottedPage page{guard.value().data()};
+Status TableIterator::CopyPage(page_id_t page_id) {
+  SLATE_ASSIGN_OR_RETURN(auto guard, heap_->pool()->FetchPageRead(page_id, AccessType::kScan));
+  if (page_ == nullptr) page_ = std::make_unique_for_overwrite<PageCopy>();
+  std::memcpy(page_->data(), guard.data().data(), kPageSize);
+  return Status::Ok();
+}
+
+Result<bool> TableIterator::ReadForwarded() {
+  // Asks the page itself, not the copy: a scan without a table lock (READ
+  // UNCOMMITTED) may find the row moved again or deleted since. While this latch
+  // is held neither can happen, because both change this slot first.
+  SLATE_ASSIGN_OR_RETURN(auto guard,
+                         heap_->pool()->FetchPageRead(rid_.page_id, AccessType::kLookup));
+  ConstSlottedPage page{guard.data()};
+  if (rid_.slot_id >= page.slot_count()) return false;
+  const SlotState state = page.State(rid_.slot_id);
+  if (state == SlotState::kNormal) {
+    SLATE_ASSIGN_OR_RETURN(auto bytes, page.Get(rid_.slot_id));
+    // The slot may since have been given to the moved copy of another row.
+    if ((TupleHeader::Decode(bytes).flags & kFlagForwardTarget) != 0) return false;
+    forwarded_ = Tuple::Copy(bytes);
+    return true;
+  }
+  if (state != SlotState::kForwarded) return false;
+
+  SLATE_ASSIGN_OR_RETURN(const RID target, page.Forward(rid_.slot_id));
+  SLATE_ASSIGN_OR_RETURN(auto target_guard,
+                         heap_->pool()->FetchPageRead(target.page_id, AccessType::kLookup));
+  SLATE_ASSIGN_OR_RETURN(auto bytes, ConstSlottedPage{target_guard.data()}.Get(target.slot_id));
+  forwarded_ = Tuple::Copy(bytes);
+  return true;
+}
+
+void TableIterator::FindRow() {
+  for (;;) {
+    ConstSlottedPage page{*page_};
     const uint16_t count = page.slot_count();
 
     for (; rid_.slot_id < count; ++rid_.slot_id) {
@@ -395,26 +431,10 @@ void TableIterator::Advance(bool from_current) {
       // Forwarded slots ARE visited: the row's identity is this RID, and
       // following the hop yields the current payload.
       if (state == SlotState::kForwarded) {
-        auto target = page.Forward(rid_.slot_id);
-        if (!target.ok()) {
-          status_ = std::move(target).status();
-          rid_ = RID{};
-          return;
-        }
-        auto tguard = heap_->pool()->FetchPageRead(target.value().page_id, AccessType::kLookup);
-        if (!tguard.ok()) {
-          status_ = std::move(tguard).status();
-          rid_ = RID{};
-          return;
-        }
-        ConstSlottedPage tpage{tguard.value().data()};
-        auto bytes = tpage.Get(target.value().slot_id);
-        if (!bytes.ok()) {
-          status_ = std::move(bytes).status();
-          rid_ = RID{};
-          return;
-        }
-        tuple_ = Tuple::Copy(bytes.value());
+        auto found = ReadForwarded();
+        if (!found.ok()) return Fail(std::move(found).status());
+        if (!found.value()) continue;
+        tuple_ = forwarded_.ref();
         return;
       }
 
@@ -428,14 +448,18 @@ void TableIterator::Advance(bool from_current) {
       // second time in a single scan.
       if ((TupleHeader::Decode(bytes.value()).flags & kFlagForwardTarget) != 0) continue;
 
-      tuple_ = Tuple::Copy(bytes.value());
+      tuple_ = TupleRef{bytes.value()};
       return;
     }
 
-    rid_.page_id = page.next_page();
-    rid_.slot_id = 0;
+    const page_id_t next = page.next_page();
+    if (next == kInvalidPageId) {
+      rid_ = RID{};
+      return;
+    }
+    if (Status s = CopyPage(next); !s.ok()) return Fail(std::move(s));
+    rid_ = RID{next, 0};
   }
-  rid_ = RID{};
 }
 
 }  // namespace slate
