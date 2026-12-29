@@ -191,9 +191,11 @@ Status Engine::TrimLog(txn_id_t next_txn_id) {
 void Engine::Fail(Status why) {
   std::lock_guard lock(failure_latch_);
   if (failure_.ok()) failure_ = std::move(why);
+  failed_.store(!failure_.ok(), std::memory_order_release);
 }
 
 Status Engine::failure() const {
+  if (!failed_.load(std::memory_order_acquire)) return Status::Ok();
   std::lock_guard lock(failure_latch_);
   if (failure_.ok()) return Status::Ok();
   return Status{failure_.code(),

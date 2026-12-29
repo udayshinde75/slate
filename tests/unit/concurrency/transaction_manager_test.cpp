@@ -236,5 +236,50 @@ TEST_F(TxnManagerTest, CommitAndAbortBothReleaseLocks) {
   ASSERT_TRUE(txns_->Commit(c).ok());
 }
 
+TEST_F(TxnManagerTest, ATransactionThatOnlyReadsLogsNothing) {
+  const uint64_t before = log_->stats().records_appended;
+  Transaction* committed = txns_->Begin();
+  EXPECT_FALSE(committed->has_changes());
+  ASSERT_TRUE(txns_->Commit(committed).ok());
+  Transaction* rolled_back = txns_->Begin();
+  ASSERT_TRUE(txns_->RollbackTo(rolled_back, rolled_back->context().prev_lsn).ok());
+  ASSERT_TRUE(txns_->Abort(rolled_back).ok());
+  EXPECT_EQ(log_->stats().records_appended, before);
+  EXPECT_EQ(txns_->active_count(), 0u);
+}
+
+// The savepoint before a transaction's first change is "nothing logged yet",
+// which must undo that change and leave the transaction usable.
+TEST_F(TxnManagerTest, RollingBackTheFirstStatementKeepsTheRestPossible) {
+  Transaction* txn = txns_->Begin();
+  const lsn_t start = txn->context().prev_lsn;
+  ASSERT_TRUE(Heap()->InsertTuple(Row(1, "undone"), &txn->context()).ok());
+  ASSERT_TRUE(txns_->RollbackTo(txn, start).ok());
+  EXPECT_TRUE(ScanIds().empty());
+  ASSERT_TRUE(Heap()->InsertTuple(Row(2, "undone later"), &txn->context()).ok());
+  ASSERT_TRUE(txns_->Abort(txn).ok());
+  EXPECT_TRUE(ScanIds().empty());
+
+  Transaction* next = txns_->Begin();
+  ASSERT_TRUE(Heap()->InsertTuple(Row(3, "kept"), &next->context()).ok());
+  ASSERT_TRUE(txns_->Commit(next).ok());
+  EXPECT_EQ(ScanIds(), std::set<int32_t>{3});
+}
+
+TEST_F(TxnManagerTest, RunIfIdleSeesEveryOpenTransaction) {
+  // More than there are shards, so that each of them is the last one at some point.
+  std::vector<Transaction*> open;
+  for (int i = 0; i < 40; ++i) open.push_back(txns_->Begin());
+  int runs = 0;
+  const auto work = [&] { ++runs; return Status::Ok(); };
+  for (Transaction* txn : open) {
+    ASSERT_TRUE(txns_->RunIfIdle(work).ok());
+    EXPECT_EQ(runs, 0);
+    ASSERT_TRUE(txns_->Commit(txn).ok());
+  }
+  ASSERT_TRUE(txns_->RunIfIdle(work).ok());
+  EXPECT_EQ(runs, 1);
+}
+
 }  // namespace
 }  // namespace slate

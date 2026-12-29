@@ -244,5 +244,28 @@ TEST_F(UndoTest, RollsBackSeveralInterleavedTransactions) {
   EXPECT_TRUE(ScanIds().empty());
 }
 
+// A transaction's first record is its first change, whatever kind that is. Undo
+// must finish it all the same, or every later recovery would start over.
+TEST_F(UndoTest, EndsATransactionWhateverItsFirstRecordIs) {
+  TxnContext heap_first{7, kInvalidLsn};
+  ASSERT_TRUE(Heap()->InsertTuple(Row(1, "doomed"), &heap_first).ok());
+  LogRecord index = LogRecord::IndexInsert(8, kInvalidLsn, 9, 9, {}, RID{1, 1});
+  ASSERT_TRUE(log_->Append(index).ok());
+  LogRecord smo = LogRecord::BTreeSmo(9, kInvalidLsn);
+  ASSERT_TRUE(log_->Append(smo).ok());
+
+  const AnalysisResult analysis = Analyze();
+  ASSERT_EQ(analysis.losers.size(), 3u);
+  RecoveryManager recovery(log_.get(), pool_.get(), disk_.get());
+  int index_undone = 0;
+  recovery.set_index_undo([&](const LogRecord&) { ++index_undone; return Status::Ok(); });
+  auto stats = recovery.Undo(analysis);
+  ASSERT_TRUE(stats.ok()) << stats.status().ToString();
+  EXPECT_EQ(stats.value().transactions_ended, 3u) << stats.value().ToString();
+  EXPECT_EQ(index_undone, 1);
+  EXPECT_TRUE(ScanIds().empty());
+  EXPECT_TRUE(Analyze().losers.empty());
+}
+
 }  // namespace
 }  // namespace slate

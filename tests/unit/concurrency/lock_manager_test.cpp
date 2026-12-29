@@ -338,5 +338,162 @@ TEST_F(LockManagerTest, TryLockLeavesNoResidueInTheQueue) {
       << "a failed try-lock left residue in the queue";
 }
 
+// ===========================================================================
+// Shared table locks that skip the queue
+// ===========================================================================
+namespace {
+
+void WaitForWaiter(const LockManager& locks, size_t count = 1) {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (locks.waiter_count() < count && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_GE(locks.waiter_count(), count);
+}
+
+}  // namespace
+
+// More readers than there are slots, let alone slots one thread tries.
+TEST(SharedTableLocks, AWriterWaitsForEveryReaderHoweverManyThereAre) {
+  LockManager locks(10s);
+  std::vector<std::unique_ptr<Transaction>> readers;
+  for (txn_id_t id = 1; id <= 100; ++id) {
+    readers.push_back(std::make_unique<Transaction>(id, IsolationLevel::kRepeatableRead));
+    ASSERT_TRUE(locks.LockTable(readers.back().get(), LockMode::kShared, 7).ok());
+  }
+
+  Transaction writer(200, IsolationLevel::kRepeatableRead);
+  std::atomic<bool> granted{false};
+  std::thread thread([&] {
+    EXPECT_TRUE(locks.LockTable(&writer, LockMode::kExclusive, 7).ok());
+    granted = true;
+  });
+  WaitForWaiter(locks);
+  for (auto& reader : readers) {
+    EXPECT_FALSE(granted) << "transaction " << reader->id() << " is still reading";
+    ASSERT_TRUE(locks.ReleaseAll(reader.get()).ok());
+  }
+  thread.join();
+  EXPECT_TRUE(granted);
+  ASSERT_TRUE(locks.ReleaseAll(&writer).ok());
+}
+
+TEST(SharedTableLocks, AReaderDoesNotOvertakeAWaitingWriter) {
+  LockManager locks(10s);
+  Transaction first(1, IsolationLevel::kRepeatableRead);
+  Transaction writer(2, IsolationLevel::kRepeatableRead);
+  Transaction second(3, IsolationLevel::kRepeatableRead);
+  ASSERT_TRUE(locks.LockTable(&first, LockMode::kShared, 7).ok());
+
+  std::atomic<bool> written{false};
+  std::thread writing([&] {
+    EXPECT_TRUE(locks.LockTable(&writer, LockMode::kExclusive, 7).ok());
+    written = true;
+    EXPECT_TRUE(locks.ReleaseAll(&writer).ok());
+  });
+  WaitForWaiter(locks);
+  std::thread reading([&] {
+    EXPECT_TRUE(locks.LockTable(&second, LockMode::kShared, 7).ok());
+    EXPECT_TRUE(written) << "the writer asked first";
+  });
+  WaitForWaiter(locks, 2);
+  ASSERT_TRUE(locks.ReleaseAll(&first).ok());
+  writing.join();
+  reading.join();
+  ASSERT_TRUE(locks.ReleaseAll(&second).ok());
+
+  // With the writer gone, readers may skip the queue again.
+  Transaction third(4, IsolationLevel::kRepeatableRead);
+  ASSERT_TRUE(locks.LockTable(&third, LockMode::kShared, 7).ok());
+  EXPECT_NE(third.table_lock(7)->slot, nullptr);
+  ASSERT_TRUE(locks.ReleaseAll(&third).ok());
+}
+
+TEST(SharedTableLocks, CanBeAskedForTwiceAndUpgraded) {
+  LockManager locks(200ms);
+  Transaction txn(1, IsolationLevel::kRepeatableRead);
+  Transaction other(2, IsolationLevel::kRepeatableRead);
+  ASSERT_TRUE(locks.LockTable(&txn, LockMode::kShared, 7).ok());
+  ASSERT_TRUE(locks.LockTable(&txn, LockMode::kShared, 7).ok());
+  EXPECT_EQ(locks.LockTable(&txn, LockMode::kIntentionShared, 7).code(),
+            StatusCode::kInvalidArgument) << "a downgrade";
+  ASSERT_TRUE(locks.LockTable(&txn, LockMode::kExclusive, 7).ok());
+  EXPECT_FALSE(locks.LockTable(&other, LockMode::kShared, 7).ok());
+  ASSERT_TRUE(locks.ReleaseAll(&txn).ok());
+
+  // Released once means released: nothing is left to keep a writer out.
+  Transaction writer(3, IsolationLevel::kRepeatableRead);
+  EXPECT_TRUE(locks.LockTable(&writer, LockMode::kExclusive, 7).ok());
+  ASSERT_TRUE(locks.ReleaseAll(&writer).ok());
+}
+
+// Each reads what the other wants to write. The detector has to see the readers
+// although neither of them queued for its shared lock.
+TEST(SharedTableLocks, ADeadlockThroughThemIsFound) {
+  LockManager locks(10s);
+  Transaction one(1, IsolationLevel::kRepeatableRead);
+  Transaction two(2, IsolationLevel::kRepeatableRead);
+  ASSERT_TRUE(locks.LockTable(&one, LockMode::kShared, 7).ok());
+  ASSERT_TRUE(locks.LockTable(&two, LockMode::kShared, 8).ok());
+
+  std::thread first([&] {
+    EXPECT_TRUE(locks.LockTable(&one, LockMode::kExclusive, 8).ok());
+    EXPECT_TRUE(locks.ReleaseAll(&one).ok());
+  });
+  std::thread second([&] {
+    EXPECT_EQ(locks.LockTable(&two, LockMode::kExclusive, 7).code(), StatusCode::kDeadlock);
+    EXPECT_TRUE(locks.ReleaseAll(&two).ok());
+  });
+  WaitForWaiter(locks, 2);
+  EXPECT_TRUE(locks.DetectAndBreakOnce());
+  first.join();
+  second.join();
+}
+
+// The slots and the queue hand the same table back and forth all the time here.
+// `value` is deliberately not atomic: the locks are all that protects it, so a
+// reader let in beside a writer is a data race as well as a torn pair.
+TEST(SharedTableLocks, ReadersAndWritersNeverMeetUnderLoad) {
+  LockManager locks(30s);
+  struct { int64_t a = 0, b = 0; } value;
+  std::atomic<txn_id_t> next_id{1};
+  std::atomic<int64_t> writes{0}, torn{0}, failed{0};
+  constexpr int kThreads = 8, kRounds = 3000;
+
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < kRounds; ++i) {
+        Transaction txn(next_id.fetch_add(1), IsolationLevel::kRepeatableRead);
+        const int kind = (i * 7 + t) % 20;
+        Status s = locks.LockTable(&txn, kind == 0 ? LockMode::kExclusive : LockMode::kShared, 7);
+        if (s.ok() && value.a != value.b) ++torn;
+        // Now and then a reader turns writer. Two at once is refused, by design.
+        const bool upgrade = kind == 1;
+        if (s.ok() && upgrade) s = locks.LockTable(&txn, LockMode::kExclusive, 7);
+        if (s.ok() && (kind == 0 || upgrade)) {
+          ++value.a;
+          std::this_thread::yield();
+          ++value.b;
+          ++writes;
+        } else if (!s.ok() && !upgrade) {
+          ++failed;
+        }
+        EXPECT_TRUE(locks.ReleaseAll(&txn).ok());
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(torn, 0);
+  EXPECT_EQ(failed, 0);
+  EXPECT_EQ(value.a, writes);
+  EXPECT_EQ(value.b, writes);
+  EXPECT_EQ(locks.waiter_count(), 0u);
+
+  Transaction last(next_id, IsolationLevel::kRepeatableRead);
+  EXPECT_TRUE(locks.LockTable(&last, LockMode::kExclusive, 7).ok()) << "a lock was left behind";
+  EXPECT_TRUE(locks.ReleaseAll(&last).ok());
+}
+
 }  // namespace
 }  // namespace slate

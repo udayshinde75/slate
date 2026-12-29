@@ -3,6 +3,7 @@
 #include "../common/macros.h"
 #include "../storage/page/slotted_page.h"
 
+#include <algorithm>
 #include <map>
 #include <vector>
 
@@ -14,17 +15,13 @@ Transaction* TransactionManager::Begin(IsolationLevel isolation) {
   Transaction* raw = txn.get();
   raw->context().txn_id = id;
 
-  // Covers BEGIN too, so that RunIfIdle never sees a transaction that has written
-  // to the log but is not in the table.
-  std::lock_guard lock(latch_);
-  if (log_ != nullptr) {
-    LogRecord begin = LogRecord::Begin(id);
-    if (auto lsn = log_->Append(begin); lsn.ok()) {
-      raw->context().prev_lsn = lsn.value();
-      raw->set_begin_lsn(lsn.value());
-    }
-  }
-  active_[id] = std::move(txn);
+  // Nothing is logged yet. The first record a transaction writes is its first
+  // change, and one with no `prev_lsn` is where its chain begins; a transaction
+  // that only reads leaves no trace in the log at all.
+  Shard& shard = ShardOf(id);
+  std::lock_guard lock(shard.latch);   // RunIfIdle may empty the log; not in between
+  if (log_ != nullptr) raw->set_begin_lsn(log_->next_lsn());
+  shard.active[id] = std::move(txn);
   started_.fetch_add(1, std::memory_order_relaxed);
   return raw;
 }
@@ -51,13 +48,14 @@ Status TransactionManager::Commit(Transaction* txn) {
   SLATE_RETURN_IF_ERROR(locks_->ReleaseAll(txn));
   txn->set_state(TxnState::kCommitted);
 
-  if (log_ != nullptr) {
+  if (log_ != nullptr && txn->has_changes()) {
     LogRecord end = LogRecord::TxnEnd(txn->id(), txn->context().prev_lsn);
     (void)log_->Append(end);
   }
   {
-    std::lock_guard lock(latch_);
-    active_.erase(txn->id());
+    Shard& shard = ShardOf(txn->id());
+    std::lock_guard lock(shard.latch);
+    shard.active.erase(txn->id());
   }
   committed_.fetch_add(1, std::memory_order_relaxed);
   return Status::Ok();
@@ -75,13 +73,11 @@ Status TransactionManager::Abort(Transaction* txn) {
   // present is a pointer still alive, and one that is absent is never
   // dereferenced.
   {
-    std::lock_guard lock(latch_);
     bool live = false;
-    for (const auto& [id, owned] : active_) {
-      if (owned.get() == txn) {
-        live = true;
-        break;
-      }
+    for (Shard& shard : shards_) {
+      std::lock_guard lock(shard.latch);
+      live = live || std::any_of(shard.active.begin(), shard.active.end(),
+                                 [&](const auto& entry) { return entry.second.get() == txn; });
     }
     if (!live) {
       return Status{StatusCode::kTxnAborted,
@@ -89,7 +85,7 @@ Status TransactionManager::Abort(Transaction* txn) {
     }
   }
 
-  if (log_ != nullptr && pool_ != nullptr) {
+  if (log_ != nullptr && pool_ != nullptr && txn->has_changes()) {
     SLATE_RETURN_IF_ERROR(RollbackChain(txn, kInvalidLsn));
     LogRecord abort = LogRecord::Abort(txn->id(), txn->context().prev_lsn);
     if (auto lsn = log_->Append(abort); lsn.ok()) txn->context().prev_lsn = lsn.value();
@@ -99,13 +95,14 @@ Status TransactionManager::Abort(Transaction* txn) {
   if (!txn->IsAborted()) txn->Abort(AbortReason::kNone);
   txn->set_state(TxnState::kAborted);
 
-  if (log_ != nullptr) {
+  if (log_ != nullptr && txn->has_changes()) {
     LogRecord end = LogRecord::TxnEnd(txn->id(), txn->context().prev_lsn);
     (void)log_->Append(end);
   }
   {
-    std::lock_guard lock(latch_);
-    active_.erase(txn->id());
+    Shard& shard = ShardOf(txn->id());
+    std::lock_guard lock(shard.latch);
+    shard.active.erase(txn->id());
   }
   aborted_.fetch_add(1, std::memory_order_relaxed);
   return Status::Ok();
@@ -118,8 +115,8 @@ Status TransactionManager::Abort(Transaction* txn) {
 Status TransactionManager::RollbackChain(Transaction* txn, lsn_t stop) {
   // Nothing this walk needs is older than where it stops, so the rest of the
   // log -- every transaction since the database was created -- goes unread.
+  if (txn->context().prev_lsn == stop) return Status::Ok();
   const lsn_t oldest = stop != kInvalidLsn ? stop : txn->begin_lsn();
-  if (txn->context().prev_lsn == oldest) return Status::Ok();
   SLATE_RETURN_IF_ERROR(log_->FlushAll());
   SLATE_ASSIGN_OR_RETURN(std::vector<LogRecord> all,
                          log_->ReadFrom(oldest != kInvalidLsn ? oldest : kWalHeaderSize));
@@ -185,8 +182,12 @@ Status TransactionManager::RollbackChain(Transaction* txn, lsn_t stop) {
 }
 
 Status TransactionManager::RunIfIdle(const std::function<Status()>& work) {
-  std::lock_guard lock(latch_);
-  return active_.empty() ? work() : Status::Ok();
+  std::array<std::unique_lock<std::mutex>, std::tuple_size_v<decltype(shards_)>> locks;
+  for (size_t i = 0; i < shards_.size(); ++i) {
+    locks[i] = std::unique_lock{shards_[i].latch};
+    if (!shards_[i].active.empty()) return Status::Ok();
+  }
+  return work();
 }
 
 Status TransactionManager::RollbackTo(Transaction* txn, lsn_t savepoint) {
@@ -196,14 +197,19 @@ Status TransactionManager::RollbackTo(Transaction* txn, lsn_t savepoint) {
 }
 
 Transaction* TransactionManager::Get(txn_id_t id) {
-  std::lock_guard lock(latch_);
-  auto it = active_.find(id);
-  return it == active_.end() ? nullptr : it->second.get();
+  Shard& shard = ShardOf(id);
+  std::lock_guard lock(shard.latch);
+  auto it = shard.active.find(id);
+  return it == shard.active.end() ? nullptr : it->second.get();
 }
 
 size_t TransactionManager::active_count() const {
-  std::lock_guard lock(latch_);
-  return active_.size();
+  size_t count = 0;
+  for (Shard& shard : shards_) {
+    std::lock_guard lock(shard.latch);
+    count += shard.active.size();
+  }
+  return count;
 }
 
 TxnStats TransactionManager::stats() const {

@@ -22,6 +22,7 @@
 #include "lock_manager.h"
 #include "transaction.h"
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -86,7 +87,7 @@ class TransactionManager {
   }
 
  private:
-  // Walks back from the newest record to `stop`, or to BEGIN if that is invalid.
+  // Walks back from the newest record to `stop`, or to the first if that is invalid.
   Status RollbackChain(Transaction* txn, lsn_t stop);
 
   LockManager* locks_;
@@ -98,8 +99,15 @@ class TransactionManager {
   // Above the catalog's reserved id. Recovery treats that one as permanently
   // committed, so a user transaction holding it could never be rolled back.
   std::atomic<txn_id_t> next_txn_id_{kFirstUserTxnId};
-  mutable std::mutex latch_;
-  std::unordered_map<txn_id_t, std::unique_ptr<Transaction>> active_;
+  // The open transactions, by id modulo the number of shards. Ids are handed out
+  // in turn, so connections starting transactions at once meet different latches.
+  // Whoever needs more than one takes them in order.
+  struct alignas(128) Shard {
+    std::mutex latch;
+    std::unordered_map<txn_id_t, std::unique_ptr<Transaction>> active;
+  };
+  mutable std::array<Shard, 16> shards_;
+  [[nodiscard]] Shard& ShardOf(txn_id_t id) const { return shards_[id % shards_.size()]; }
 
   std::atomic<uint64_t> started_{0}, committed_{0}, aborted_{0}, rolled_back_{0};
 };

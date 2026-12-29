@@ -25,6 +25,7 @@
 #include "../recovery/recovery_manager.h"
 #include "../storage/disk/disk_manager.h"
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -108,6 +109,7 @@ class Engine {
   bool closed_ = false;
   mutable std::mutex failure_latch_;
   Status failure_;
+  std::atomic<bool> failed_{false};   // set after failure_, so that asking is cheap
 };
 
 }  // namespace slate
