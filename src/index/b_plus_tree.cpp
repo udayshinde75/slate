@@ -66,9 +66,13 @@ size_t InternalEntrySize(const InternalEntry& e) { return e.key.size() + kIntern
 // DISK, not when it may change in memory. The buffer pool refuses to write any
 // page whose LSN exceeds the flushed LSN, so the log always lands first.
 Status BPlusTree::RedoIndexRecord(const LogRecord& record, std::span<std::byte> page_bytes) {
-  // A leaf reached by raising the high-water mark is a zeroed page with no leaf
-  // layout at all.
-  if (PageHeader::Decode(page_bytes).page_type != PageType::kBTreeLeaf) {
+  // The page may have no leaf layout: it was only just made addressable, or it was
+  // freed after this record, and perhaps allocated again, which wipes it on disk at
+  // once. In the second case what this rebuilds is part of a leaf that nothing
+  // refers to, or that a later record replaces whole. It always fits, being less
+  // than the leaf once held.
+  if (PageHeader::Decode(page_bytes).page_type != PageType::kBTreeLeaf ||
+      LeafView{page_bytes}.free_ptr() == 0) {
     LeafPage::Initialize(page_bytes, record.page_id);
   }
   LeafPage leaf{page_bytes};

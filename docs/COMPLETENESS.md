@@ -1,6 +1,6 @@
 # What works, what does not
 
-As of version 1.1.0 and the unreleased changes after it. What changed between versions is in [CHANGELOG.md](../CHANGELOG.md).
+As of version 1.2.0. What changed between versions is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Supported
 
@@ -41,11 +41,12 @@ As of version 1.1.0 and the unreleased changes after it. What changed between ve
   under 1.0.0 in the changelog. `DECIMAL` arithmetic is compared with Python's.
 - The log of a killed process, cut at many points and recovered each time, with every index compared
   to its table.
-
+- The same databases used and killed again and again, sometimes while they recover, and compared each
+  time with what had been committed.
 - Every order in which the steps of taking and giving up a shared table lock, and of reading a page
   without locking it, can happen, tried on models of that code.
 
-The scripts for the last three are in `scripts/checks/`.
+The scripts for the last four are in `scripts/checks/`.
 
 ## Not supported
 
@@ -59,9 +60,11 @@ windows.
 
 ## Known limits
 
-- **More threads help little.** Writers to one table take turns. Connections that read by key together
-  manage about 1.7 times what one does with 4 threads and 2.2 times with 8 (Apple M2, which has 4
-  fast cores and 4 slow ones).
+- **More threads help reading, not writing.** Writers to one table take turns. Reading by key, 4
+  threads manage about 1.7 times what one does and 8 about 2.1 times; scanning a table, 3.4 and 4
+  times (Apple M2, which has 4 fast cores and 4 slow ones).
+- **`ON DELETE RESTRICT` allows one `DELETE` to remove a row together with the rows that refer to it**,
+  in a table that refers to itself. SQLite refuses that. No reference is left broken.
 - **A crash can waste space.** Pages that were free, or being freed, are forgotten rather than reused.
   No data is affected.
 - **The log is emptied only when no transaction is open** and it has passed 64 MB. If transactions

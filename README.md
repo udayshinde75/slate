@@ -140,13 +140,13 @@ Full stack, 2M rows of ~73 bytes (`benchmarks/micro/table_heap_bench.cpp`):
 
 | | table fits in pool | pool 12x smaller than table |
 |---|---|---|
-| insert | 1.15 M rows/s | 1.77 M rows/s |
-| **scan** | **10.53 M rows/s** (728 MiB/s) | **8.57 M rows/s** (592 MiB/s) |
-| pool hit rate | 99.5% | 98.6% |
+| insert | 1.9 M rows/s | 1.9 M rows/s |
+| **scan** | **82 M rows/s** (5.6 GiB/s) | **27 M rows/s** (1.8 GiB/s) |
 
-Shrinking the buffer pool to 8% of the table costs only 19% of scan throughput: sequential access
-has near-perfect locality, and tagging scan reads as `AccessType::kScan` stops them evicting the
-working set (see the replacement policy section below).
+A scan copies each page once and reads its rows from the copy. With a pool that holds only 8% of the
+table, it also has to read every page from the file, here out of the operating system's cache. Tagging
+scan reads as `AccessType::kScan` stops them evicting the working set (see the replacement policy
+section below). Through SQL a scan is slower: about 11 M rows/s with a filter and a `SUM`.
 
 ## RID stability
 

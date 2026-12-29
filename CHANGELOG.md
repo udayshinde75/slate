@@ -1,28 +1,52 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
-### Changed
+**Upgrade if you use 1.1.0 or 1.0.** Both can lose data or refuse to open a database:
 
-- **Reading no longer writes to the log.** Every `SELECT` used to add two records, 132 bytes, and wake
-  the thread that writes them to disk.
-- **Reading by key is faster**: about 2.1 times on one connection and 3.8 times on four (Apple M2).
-  Statements that only read a table no longer queue up to lock it.
-- **Index lookups no longer get slower with more threads.** Eight threads used to manage 0.4 times
-  what one did, and now manage 3.5 times. Reading many rows on eight connections is about twice as
-  fast.
-- **Finding a table, view or index takes no lock of its own.** Every statement locks the whole catalog
-  first anyway. Reading by key on eight connections is about 1.4 times as fast for it.
-- **Reading a whole table is about twice as fast.** A scan fetches each page once instead of once for
-  every row, and reuses the memory of rows it has finished with. Scans on several connections no longer
-  hold each other up at every row.
+- **Committed changes could be lost**, and queries give wrong answers, when several connections used a
+  database larger than its cache (128 MiB unless you set `buffer_pool_bytes`). 1.2.0 stops this, but
+  cannot bring back what an earlier version lost. One connection at a time, as in `slate-cli`, was
+  not affected.
+- **A database could not be opened again after a crash or a kill**, with an error such as
+  `leaf is full` or `cannot extend the slot directory`. Nothing is lost in this case: keep the
+  database file and the `.wal` file next to it, and 1.2.0 opens them.
+
+Reading is also faster, above all from several connections at once. SQL and the file format are
+unchanged, so 1.1.0 can still open files from 1.2.0.
 
 ### Fixed
 
+- **Lost changes with several connections.** To make room in the cache, a thread writes out a changed
+  page, and others go on meanwhile. If one of them brought in the page the first was after, that page
+  was in memory twice, and changes to one of the copies were forgotten.
+- **Databases that did not open after a crash**, for two reasons. Recovery did not gather the free
+  space of a full page before adding a row to it, as the original insert had. And it stopped at an
+  index page that had been freed and used again since the last time the log was emptied.
 - Threads sharing one `BPlusTree` object could miss a key, or lose an insert, while another thread
   merged pages. SQL was never affected: a statement that changes a table locks all of it.
 
-The file format is unchanged.
+### Changed
+
+Statements per second, on an Apple M2 with 4 fast cores and 4 slow ones:
+
+| Connections | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `SELECT` by key, 1.1.0 | 152,000 | 156,000 | 150,000 | 160,000 |
+| `SELECT` by key, 1.2.0 | 311,000 | 343,000 | 516,000 | 647,000 |
+| Scan of 20,000 rows, 1.1.0 | 283 | 413 | 505 | 375 |
+| Scan of 20,000 rows, 1.2.0 | 574 | 1,125 | 1,947 | 2,327 |
+
+- **Reading no longer writes to the log.** Every `SELECT` used to add two records, 132 bytes, and wake
+  the thread that writes them to disk.
+- **Statements that only read a table no longer queue up to lock it**, and finding a table, view or
+  index takes no lock of its own.
+- **Index lookups no longer get slower with more threads.** Eight threads used to manage 0.4 times
+  what one did, and now manage 3.5 times.
+- **A scan fetches each page once** instead of once for every row, and reuses the memory of rows it has
+  finished with.
+
+Changing rows is about as fast as before: writers to one table still take turns.
 
 ## 1.1.0
 

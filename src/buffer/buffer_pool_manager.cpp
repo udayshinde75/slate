@@ -81,13 +81,20 @@ BufferPoolShard::BufferPoolShard(DiskManager* disk, std::span<std::byte> slab, s
   }
 }
 
-// Precondition: `lock` is held. Releases it across the write.
+// Precondition: `lock` is held. Releases it across the write, so whatever the
+// caller knew about other pages may no longer be true afterwards.
 Status BufferPoolShard::FlushFrameLocked(std::unique_lock<std::mutex>& lock, Frame& frame) {
   if (!frame.is_dirty || frame.state != FrameState::kValid) return Status::Ok();
 
   const page_id_t pid = frame.page_id;
   const lsn_t page_lsn = PageHeader::Decode(frame.data).lsn;
+  const auto fid = static_cast<frame_id_t>(&frame - frames_.data());
   frame.state = FrameState::kLoading;  // fence others off during the write
+  // The pin keeps the frame from being reused meanwhile. The page counts as clean
+  // from here on, so that a change made during the write marks it dirty again.
+  ++frame.pin_count;
+  replacer_->SetEvictable(fid, false);
+  frame.is_dirty = false;
 
   lock.unlock();
   Status s;
@@ -102,9 +109,11 @@ Status BufferPoolShard::FlushFrameLocked(std::unique_lock<std::mutex>& lock, Fra
 
   frame.state = FrameState::kValid;
   if (s.ok()) {
-    frame.is_dirty = false;
     pages_written_.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    frame.is_dirty = true;
   }
+  if (--frame.pin_count == 0) replacer_->SetEvictable(fid, true);
   load_cv_.notify_all();
   return s;
 }
@@ -135,34 +144,35 @@ std::optional<frame_id_t> BufferPoolShard::PickVictim() {
 Result<Frame*> BufferPoolShard::FetchPage(page_id_t page_id, AccessType type) {
   std::unique_lock lock(latch_);
 
+  bool missed = false;
+  frame_id_t fid = kInvalidFrameId;
   for (;;) {
-    auto it = page_table_.find(page_id);
-    if (it == page_table_.end()) break;
-
-    Frame& f = frames_[it->second];
-    if (f.state == FrameState::kLoading) {
-      // Another thread is already reading this page. Waiting is what stops two
-      // threads issuing the same read, and what stops us holding the latch
-      // across someone else's I/O.
-      load_waits_.fetch_add(1, std::memory_order_relaxed);
-      load_cv_.wait(lock);
-      continue;
+    if (auto it = page_table_.find(page_id); it != page_table_.end()) {
+      Frame& f = frames_[it->second];
+      if (f.state == FrameState::kLoading) {
+        // Another thread is already reading this page. Waiting is what stops two
+        // threads issuing the same read, and what stops us holding the latch
+        // across someone else's I/O.
+        load_waits_.fetch_add(1, std::memory_order_relaxed);
+        load_cv_.wait(lock);
+        continue;
+      }
+      ++f.pin_count;
+      fid = static_cast<frame_id_t>(it->second);
+      replacer_->RecordAccess(fid, type);
+      replacer_->SetEvictable(fid, false);
+      if (!missed) hits_.fetch_add(1, std::memory_order_relaxed);
+      return &f;
     }
-    ++f.pin_count;
-    const auto fid = static_cast<frame_id_t>(it->second);
-    replacer_->RecordAccess(fid, type);
-    replacer_->SetEvictable(fid, false);
-    hits_.fetch_add(1, std::memory_order_relaxed);
-    return &f;
-  }
 
-  misses_.fetch_add(1, std::memory_order_relaxed);
+    if (!missed) misses_.fetch_add(1, std::memory_order_relaxed);
+    missed = true;
 
-  frame_id_t fid;
-  if (!free_list_.empty()) {
-    fid = free_list_.back();
-    free_list_.pop_back();
-  } else {
+    if (!free_list_.empty()) {
+      fid = free_list_.back();
+      free_list_.pop_back();
+      break;
+    }
     auto victim = PickVictim();
     if (!victim.has_value()) {
       return Status{StatusCode::kBufferPoolFull,
@@ -170,22 +180,29 @@ Result<Frame*> BufferPoolShard::FetchPage(page_id_t page_id, AccessType type) {
                         std::to_string(page_id)};
     }
     fid = *victim;
-    evictions_.fetch_add(1, std::memory_order_relaxed);
+    if (!frames_[fid].is_dirty) {
+      evictions_.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
+
+    dirty_evictions_.fetch_add(1, std::memory_order_relaxed);
+    // Afterwards the frame is a candidate again, whether or not that worked: it
+    // still holds its page.
+    SLATE_RETURN_IF_ERROR(FlushFrameLocked(lock, frames_[fid]));
+    if (page_table_.count(page_id) != 0) {
+      // Somebody else brought the page in during the write. A second copy of it
+      // would lose whatever is changed in the first.
+      continue;
+    }
+    if (frames_[fid].pin_count == 0 && !frames_[fid].is_dirty) {
+      replacer_->SetEvictable(fid, false);
+      evictions_.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
   }
 
   Frame& f = frames_[fid];
   const page_id_t old_page_id = f.page_id;
-  const bool must_flush = f.is_dirty && f.state == FrameState::kValid;
-
-  if (must_flush) {
-    dirty_evictions_.fetch_add(1, std::memory_order_relaxed);
-    if (Status s = FlushFrameLocked(lock, f); !s.ok()) {
-      // Put the frame back rather than losing it. The page it holds is still
-      // valid and still dirty, so it stays in the page table.
-      replacer_->SetEvictable(fid, true);
-      return s;
-    }
-  }
 
   // Claim the frame for the new page *before* releasing the latch, marking it
   // kLoading. No other thread can now select it, and anyone asking for this
@@ -240,6 +257,11 @@ void BufferPoolShard::UnpinPage(Frame* frame, bool is_dirty) {
 Status BufferPoolShard::FlushPage(page_id_t page_id) {
   std::unique_lock lock(latch_);
   auto it = page_table_.find(page_id);
+  // Somebody else's write of it has to be over before this says that it is.
+  while (it != page_table_.end() && frames_[it->second].state == FrameState::kLoading) {
+    load_cv_.wait(lock);
+    it = page_table_.find(page_id);
+  }
   if (it == page_table_.end()) return Status::Ok();
   return FlushFrameLocked(lock, frames_[it->second]);
 }
@@ -247,6 +269,8 @@ Status BufferPoolShard::FlushPage(page_id_t page_id) {
 Status BufferPoolShard::FlushAll() {
   std::unique_lock lock(latch_);
   for (Frame& f : frames_) {
+    // Likewise: a checkpoint must not get ahead of a page still being written.
+    load_cv_.wait(lock, [&] { return f.state != FrameState::kLoading; });
     if (f.state == FrameState::kValid && f.is_dirty) {
       SLATE_RETURN_IF_ERROR(FlushFrameLocked(lock, f));
     }
@@ -255,8 +279,13 @@ Status BufferPoolShard::FlushAll() {
 }
 
 Status BufferPoolShard::Evict(page_id_t page_id) {
-  std::lock_guard lock(latch_);
+  std::unique_lock lock(latch_);
   auto it = page_table_.find(page_id);
+  // Whoever is reading or writing the page is still using its frame.
+  while (it != page_table_.end() && frames_[it->second].state == FrameState::kLoading) {
+    load_cv_.wait(lock);
+    it = page_table_.find(page_id);
+  }
   if (it == page_table_.end()) return Status::Ok();
 
   Frame& f = frames_[it->second];
