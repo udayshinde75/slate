@@ -400,5 +400,62 @@ TEST_F(IndexCrashTest, IndexesCreatedThroughSqlSurviveACrash) {
   EXPECT_EQ(found.value().rows.size(), 2u);
 }
 
+// The index gives a page up and gets it back, all in one session. Taking it back
+// wipes it on disk at once, while the log still holds changes from its first life.
+// Recovery used to fail on the first of those, and the database never opened again.
+TEST_F(IndexCrashTest, APageFreedAndReusedBeforeACrash) {
+  const auto rows = [](int from, int to, char letter) {
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = from; i < to; ++i) {
+      sql += (i > from ? ", (" : "(") + std::to_string(i) + ", '" +
+             std::string(300, letter) + std::to_string(i) + "')";
+    }
+    return sql;
+  };
+  {
+    auto database = Database::Open(db_.string());
+    ASSERT_TRUE(database.ok()) << database.status().ToString();
+    auto c = database.value()->Connect().value();
+    ASSERT_TRUE(c->Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s VARCHAR(400))").ok());
+    ASSERT_TRUE(c->Execute("CREATE INDEX t_s ON t (s)").ok());
+    ASSERT_TRUE(c->Execute(rows(100, 150, 'm')).ok());   // three leaves, the last with room
+  }
+
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    auto database = Database::Open(db_.string());
+    if (!database.ok()) ::_exit(20);
+    auto c = database.value()->Connect().value();
+    // Into a leaf that already exists, then the leaves merge away, then others are
+    // split off, on the same pages.
+    if (!c->Execute(rows(150, 152, 'm')).ok()) ::_exit(22);
+    for (int i = 100; i < 150; ++i) {
+      if (!c->Execute("DELETE FROM t WHERE id = " + std::to_string(i)).ok()) ::_exit(23);
+    }
+    for (int i = 300; i < 500; ++i) {
+      if (!c->Execute(rows(i, i + 1, i % 2 == 0 ? 'a' : 'z')).ok()) ::_exit(24);
+    }
+    ::raise(SIGKILL);
+    ::_exit(0);
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) << WEXITSTATUS(status);
+
+  auto database = Database::Open(db_.string());
+  ASSERT_TRUE(database.ok()) << database.status().ToString();
+  auto c = database.value()->Connect().value();
+  for (const char* sql : {"SELECT id FROM t", "SELECT id FROM t ORDER BY s LIMIT 9999",
+                          "SELECT id FROM t ORDER BY id LIMIT 9999"}) {
+    auto result = c->Execute(sql);
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    std::set<int32_t> ids;
+    for (const Row& row : result.value().rows) ids.insert(row.values[0].AsInteger());
+    EXPECT_EQ(result.value().rows.size(), 202u) << sql;
+    EXPECT_EQ(ids.size(), 202u) << sql;
+    EXPECT_EQ(*ids.begin(), 150) << sql;
+  }
+}
+
 }  // namespace
 }  // namespace slate

@@ -328,24 +328,33 @@ namespace {
 constexpr size_t kSlotCountOffsetLocal = 24;
 }  // namespace
 
+// Grows the directory until it has `slot`. The new entries come out of the free
+// region, which may first have to be gathered, as Insert() does: compaction is not
+// logged, so a page being recovered can have its free space in pieces where the
+// original had it in one.
+Status SlottedPage::ReachSlot(slot_id_t slot) {
+  const uint16_t existing = slot_count();
+  if (slot < existing) return Status::Ok();
+  const size_t needed = (static_cast<size_t>(slot) + 1 - existing) * kSlotSize;
+  if (ContiguousFreeSpace() < needed) {
+    if (static_cast<size_t>(ContiguousFreeSpace()) + FragmentedBytes() < needed) {
+      return Status::OutOfRange("cannot extend the slot directory to reach slot " +
+                                std::to_string(slot));
+    }
+    Compact();
+  }
+  for (slot_id_t s = existing; s <= slot; ++s) {
+    StoreU16(mutable_page_.data() + kSlotCountOffsetLocal, static_cast<uint16_t>(s + 1));
+    SetSlot(s, 0, 0, SlotState::kEmpty);
+  }
+  return Status::Ok();
+}
+
 Status SlottedPage::RedoPlaceAt(slot_id_t slot, std::span<const std::byte> payload) {
   if (payload.size() > kSlotLengthMask) return Status::OutOfRange("payload too large for a slot");
   const auto len = static_cast<uint16_t>(payload.size());
 
-  // Grow the directory to reach `slot`. Each new entry costs kSlotSize of the
-  // free region, so the space check has to account for all of them.
-  const uint16_t existing = slot_count();
-  if (slot >= existing) {
-    const size_t new_slots = static_cast<size_t>(slot) + 1 - existing;
-    if (ContiguousFreeSpace() < new_slots * kSlotSize) {
-      return Status::OutOfRange("cannot extend the slot directory to reach slot " +
-                                std::to_string(slot));
-    }
-    for (slot_id_t s = existing; s <= slot; ++s) {
-      StoreU16(mutable_page_.data() + kSlotCountOffsetLocal, static_cast<uint16_t>(s + 1));
-      SetSlot(s, 0, 0, SlotState::kEmpty);
-    }
-  }
+  SLATE_RETURN_IF_ERROR(ReachSlot(slot));
 
   // Reuse the existing extent when it is large enough. Redo replays the same
   // record repeatedly across restarts, so the common path must not consume
@@ -392,18 +401,7 @@ Status SlottedPage::RedoForwardAt(slot_id_t slot, std::span<const std::byte> enc
 }
 
 Status SlottedPage::RedoDeleteAt(slot_id_t slot) {
-  const uint16_t existing = slot_count();
-  if (slot >= existing) {
-    const size_t new_slots = static_cast<size_t>(slot) + 1 - existing;
-    if (ContiguousFreeSpace() < new_slots * kSlotSize) {
-      return Status::OutOfRange("cannot extend the slot directory to reach slot " +
-                                std::to_string(slot));
-    }
-    for (slot_id_t s = existing; s <= slot; ++s) {
-      StoreU16(mutable_page_.data() + kSlotCountOffsetLocal, static_cast<uint16_t>(s + 1));
-      SetSlot(s, 0, 0, SlotState::kEmpty);
-    }
-  }
+  SLATE_RETURN_IF_ERROR(ReachSlot(slot));
   SetSlot(slot, 0, 0, SlotState::kTombstone);
   SLATE_DEBUG_INVARIANT(Validate().ok(), "slotted page corrupted by RedoDeleteAt");
   return Status::Ok();

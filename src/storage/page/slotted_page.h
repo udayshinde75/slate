@@ -154,6 +154,7 @@ class SlottedPage : public ConstSlottedPage {
   void set_next_page(page_id_t next) noexcept { StoreU32(mutable_page_.data() + 28, next); }
 
  private:
+  Status ReachSlot(slot_id_t slot);
   void SetSlot(slot_id_t slot, uint16_t offset, uint16_t length, SlotState state) noexcept;
   void set_slot_count(uint16_t n) noexcept { StoreU16(mutable_page_.data() + 24, n); }
   void set_free_ptr(uint16_t p) noexcept { StoreU16(mutable_page_.data() + 26, p); }

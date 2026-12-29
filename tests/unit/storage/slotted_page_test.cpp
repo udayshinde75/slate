@@ -272,5 +272,42 @@ TEST(SlottedPage, ValidateCatchesDeliberateCorruption) {
   EXPECT_FALSE(ConstSlottedPage{raw2}.Validate().ok());
 }
 
+// Insert() tidies a page whose free space is in pieces before it adds a slot, and
+// nothing in the log says so. Recovery used to give up on such a page instead.
+TEST(SlottedPage, RedoOfANewSlotTidiesThePageFirst) {
+  for (const bool erased : {false, true}) {
+    auto raw = NewPage();
+    SlottedPage p{raw};
+    const std::string row(100, 'r');
+    while (p.ContiguousFreeSpace() >= row.size() + kSlotSize) {
+      ASSERT_TRUE(p.Insert(AsBytes(row)).ok());
+    }
+    // Use up the rest, so that not even a slot fits without tidying.
+    const std::string last(p.ContiguousFreeSpace() - kSlotSize, 'l');
+    ASSERT_TRUE(p.Insert(AsBytes(last)).ok());
+    ASSERT_EQ(p.ContiguousFreeSpace(), 0u);
+    ASSERT_TRUE(p.Delete(3).ok());
+
+    const slot_id_t next = p.slot_count();
+    const Status done = erased ? p.RedoDeleteAt(next) : p.RedoPlaceAt(next, AsBytes("new row"));
+    ASSERT_TRUE(done.ok()) << done.ToString();
+    EXPECT_EQ(p.slot_count(), next + 1);
+    if (!erased) EXPECT_EQ(ToStr(p.Get(next).value()), "new row");
+    EXPECT_EQ(ToStr(p.Get(2).value()), row);
+    EXPECT_EQ(p.State(3), SlotState::kTombstone);
+    EXPECT_TRUE(p.Validate().ok());
+  }
+}
+
+TEST(SlottedPage, RedoOfANewSlotIsRefusedWhenThePageIsReallyFull) {
+  auto raw = NewPage();
+  SlottedPage p{raw};
+  ASSERT_TRUE(p.Insert(AsBytes(std::string(p.ContiguousFreeSpace() - kSlotSize, 'x'))).ok());
+  const auto before = raw;
+  EXPECT_EQ(p.RedoPlaceAt(1, AsBytes("y")).code(), StatusCode::kOutOfRange);
+  EXPECT_EQ(p.RedoDeleteAt(1).code(), StatusCode::kOutOfRange);
+  EXPECT_EQ(raw, before);
+}
+
 }  // namespace
 }  // namespace slate

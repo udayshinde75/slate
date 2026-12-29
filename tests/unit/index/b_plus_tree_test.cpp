@@ -626,5 +626,26 @@ TEST_F(BPlusTreeTest, ConcurrentLookupsWhileTheCacheIsTooSmall) {
   EXPECT_EQ(small->pinned_count(), 0u);
 }
 
+// What reusing a page leaves on disk: the type of its new life and nothing else.
+// Changes from its old life are still in the log, and must not stop recovery.
+TEST(BPlusTreeRedo, ChangesToALeafThatWasWipedSince) {
+  for (const PageType type : {PageType::kBTreeLeaf, PageType::kFree, PageType::kHeap}) {
+    std::vector<std::byte> page(kPageSize);
+    InitializePage(page, 7, type);
+    const auto key = [](char c) { return EncodedKey(200, static_cast<std::byte>(c)); };
+    for (const LogRecord& record :
+         {LogRecord::IndexDelete(3, kInvalidLsn, 5, 7, key('a'), RID{1, 1}),
+          LogRecord::IndexInsert(3, kInvalidLsn, 5, 7, key('b'), RID{1, 2}),
+          LogRecord::IndexInsert(3, kInvalidLsn, 5, 7, key('c'), RID{1, 3}),
+          LogRecord::IndexDelete(3, kInvalidLsn, 5, 7, key('b'), RID{1, 2})}) {
+      const Status redone = BPlusTree::RedoIndexRecord(record, page);
+      ASSERT_TRUE(redone.ok()) << redone.ToString();
+    }
+    const LeafView leaf{page};
+    ASSERT_EQ(leaf.key_count(), 1u);
+    EXPECT_EQ(leaf.RidAt(0), (RID{1, 3}));
+  }
+}
+
 }  // namespace
 }  // namespace slate
