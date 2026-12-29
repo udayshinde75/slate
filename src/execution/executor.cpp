@@ -40,11 +40,12 @@ class SeqScanExecutor final : public Executor {
     if (iterator_ == table_->heap->End()) return std::optional<Row>{};
 
     Row row;
+    row.values = std::move(spare_values_);
+    row.values.clear();
     const auto columns = static_cast<column_id_t>(table_->schema.column_count());
     row.values.reserve(columns);
-    // Strings in a tuple point into the page, and the page's pin is released
-    // when the iterator advances -- so every string is copied out here. Getting
-    // this wrong is a use-after-free that only shows under memory pressure.
+    // Strings in a tuple point into the iterator's copy of the page, which it
+    // overwrites as it advances -- so every string is copied out here.
     for (column_id_t i = 0; i < columns; ++i) {
       SLATE_ASSIGN_OR_RETURN(Value value, iterator_.tuple().GetValue(table_->schema, i));
       if (!value.IsNull() && IsVariableLength(value.type())) value = row.Own(value.AsString());
@@ -56,6 +57,8 @@ class SeqScanExecutor final : public Executor {
   }
 
   const std::vector<std::string>& output_names() const override { return names_; }
+
+  void TakeBack(Row&& row) override { spare_values_ = std::move(row.values); }
 
   // The RID of the row most recently returned, which UPDATE and DELETE need.
   [[nodiscard]] RID current_rid() const { return current_rid_; }
@@ -82,6 +85,7 @@ class SeqScanExecutor final : public Executor {
   TableInfo* table_;
   ExecutionContext context_;
   TableIterator iterator_;
+  std::vector<Value> spare_values_;   // empty, or a finished row's; see TakeBack
   RID current_rid_{};
   RID last_rid_{};
   std::vector<std::string> names_;
@@ -429,8 +433,11 @@ class FilterExecutor final : public Executor {
       // Only TRUE passes. UNKNOWN is rejected exactly like FALSE, which is what
       // makes `WHERE x = NULL` return nothing.
       if (ExpressionEvaluator::Passes(verdict)) return row;
+      child_->TakeBack(std::move(*row));
     }
   }
+
+  void TakeBack(Row&& row) override { child_->TakeBack(std::move(row)); }
 
   const std::vector<std::string>& output_names() const override {
     return child_->output_names();
@@ -1046,6 +1053,7 @@ class AggregateExecutor final : public Executor {
 
         SLATE_RETURN_IF_ERROR(accumulator.state.Add(spec, value));
       }
+      child_->TakeBack(std::move(*row));
     }
 
     // `SELECT COUNT(*) FROM empty_table` must return 0, not no rows -- the

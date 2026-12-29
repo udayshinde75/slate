@@ -61,8 +61,7 @@ windows.
 
 - **More threads help little.** Writers to one table take turns. Connections that read by key together
   manage about 1.7 times what one does with 4 threads and 2.2 times with 8 (Apple M2, which has 4
-  fast cores and 4 slow ones). A scan of a whole table fetches and latches its page again for every
-  row, so several scans of one table get in each other's way.
+  fast cores and 4 slow ones).
 - **A crash can waste space.** Pages that were free, or being freed, are forgotten rather than reused.
   No data is affected.
 - **The log is emptied only when no transaction is open** and it has passed 64 MB. If transactions

@@ -108,6 +108,11 @@ class Executor {
   // Produces the next row, or nullopt at end of stream.
   virtual Result<std::optional<Row>> Next() = 0;
 
+  // Gives back a row from Next that nothing refers to any more, for its memory
+  // to be used again. Optional, and only worth it for one row after another:
+  // threads that scan at once otherwise compete for the allocator at every row.
+  virtual void TakeBack(Row&&) {}
+
   // Output column names, for the result header.
   [[nodiscard]] virtual const std::vector<std::string>& output_names() const = 0;
 };
