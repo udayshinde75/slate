@@ -218,7 +218,8 @@ Result<QueryResult> Connection::RunStatement(const ParseResult& parsed,
   const NodeType type = parsed.statement->type;
   const bool is_ddl = type == NodeType::kCreateTableStmt || type == NodeType::kDropTableStmt ||
                       type == NodeType::kCreateIndexStmt || type == NodeType::kDropIndexStmt ||
-                      type == NodeType::kAlterTableStmt;
+                      type == NodeType::kAlterTableStmt ||
+                      type == NodeType::kCreateViewStmt || type == NodeType::kDropViewStmt;
   SLATE_RETURN_IF_ERROR(LockTable(
       txn, is_ddl ? LockMode::kExclusive : LockMode::kShared, kSysTablesOid));
 

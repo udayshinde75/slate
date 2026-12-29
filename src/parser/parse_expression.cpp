@@ -1,8 +1,12 @@
+#include "../common/decimal.h"
 #include "../common/macros.h"
 #include "parser.h"
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -124,6 +128,8 @@ Result<Expr*> Parser::ParseExpr(int min_bp) {
     const Token& op = Peek();
     const InfixPower power = InfixBindingPower(op.type);
     if (power.left_bp == 0 || power.left_bp < min_bp) break;
+    // `DEFAULT 5 NOT NULL`: this NOT belongs to the column, not to the 5.
+    if (op.type == TokenType::kNot && Peek(1).type == TokenType::kNull) break;
 
     Advance();
     // `a OR b OR c ...` nests to the left without recursing here, but everything
@@ -132,6 +138,89 @@ Result<Expr*> Parser::ParseExpr(int min_bp) {
     SLATE_ASSIGN_OR_RETURN(left, ParseInfix(left, op, power.right_bp));
   }
   return left;
+}
+
+Result<std::span<OrderByItem>> Parser::ParseOrderBy() {
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kBy, "ORDER BY").status());
+  std::vector<OrderByItem> order;
+  do {
+    OrderByItem item{};
+    SLATE_ASSIGN_OR_RETURN(item.expr, ParseExpr(0));
+    if (Match(TokenType::kDesc)) {
+      item.descending = true;
+      item.nulls_first = false;   // SQL default: NULLS LAST for DESC
+    } else {
+      Match(TokenType::kAsc);
+    }
+    order.push_back(item);
+  } while (Match(TokenType::kComma));
+  return Intern(order);
+}
+
+Status Parser::ParseFrameBound(WindowFrame::Bound* bound, Expr** offset) {
+  using Bound = WindowFrame::Bound;
+  const Token start = Peek();
+  const bool unbounded = MatchWord("unbounded");
+  if (!unbounded) {
+    if (MatchWord("current")) {
+      if (!MatchWord("row")) return ErrorAt(Peek(), "expected ROW after CURRENT");
+      *bound = Bound::kCurrentRow;
+      return Status::Ok();
+    }
+    // Stops before the AND of `BETWEEN 1 PRECEDING AND ...`.
+    SLATE_ASSIGN_OR_RETURN(*offset, ParseExpr(kBpAdd));
+  }
+  if (MatchWord("preceding")) {
+    *bound = unbounded ? Bound::kUnboundedPreceding : Bound::kPreceding;
+  } else if (MatchWord("following")) {
+    *bound = unbounded ? Bound::kUnboundedFollowing : Bound::kFollowing;
+  } else {
+    return ErrorAt(start, "expected CURRENT ROW, or UNBOUNDED or a number before PRECEDING "
+                          "or FOLLOWING");
+  }
+  return Status::Ok();
+}
+
+Result<WindowSpec*> Parser::ParseWindow() {
+  using Bound = WindowFrame::Bound;
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, "OVER").status());
+  WindowSpec* window = result_->arena.Make<WindowSpec>();
+  if (Check(TokenType::kIdentifier) && Peek(1).type == TokenType::kBy && MatchWord("partition")) {
+    Advance();
+    std::vector<Expr*> keys;
+    do {
+      SLATE_ASSIGN_OR_RETURN(Expr* key, ParseExpr(0));
+      keys.push_back(key);
+    } while (Match(TokenType::kComma));
+    window->partition_by = Intern(keys);
+  }
+  if (Match(TokenType::kOrder)) {
+    SLATE_ASSIGN_OR_RETURN(window->order_by, ParseOrderBy());
+  }
+  WindowFrame& frame = window->frame;
+  const Token start = Peek();
+  frame.rows = MatchWord("rows");
+  if (frame.rows || MatchWord("range")) {
+    if (Match(TokenType::kBetween)) {
+      SLATE_RETURN_IF_ERROR(ParseFrameBound(&frame.start, &frame.start_offset));
+      SLATE_RETURN_IF_ERROR(Expect(TokenType::kAnd, "BETWEEN").status());
+      SLATE_RETURN_IF_ERROR(ParseFrameBound(&frame.end, &frame.end_offset));
+    } else {
+      SLATE_RETURN_IF_ERROR(ParseFrameBound(&frame.start, &frame.start_offset));
+    }
+    if (frame.start == Bound::kUnboundedFollowing || frame.end == Bound::kUnboundedPreceding ||
+        frame.start > frame.end) {
+      return ErrorAt(start, "the window's frame would end before it starts");
+    }
+    if (!frame.rows && (frame.start_offset != nullptr || frame.end_offset != nullptr)) {
+      return ErrorAt(start, "RANGE cannot count; use ROWS with n PRECEDING or n FOLLOWING");
+    }
+  }
+  if (!Check(TokenType::kRParen)) {
+    return ErrorAt(Peek(), "expected PARTITION BY, ORDER BY, ROWS, RANGE or ')' in OVER");
+  }
+  Advance();
+  return window;
 }
 
 Result<Expr*> Parser::ParsePrefix() {
@@ -152,21 +241,25 @@ Result<Expr*> Parser::ParsePrefix() {
       Advance();
       auto* node = MakeNode<LiteralExpr>(NodeType::kLiteral, token);
       const std::string_view text = token.text;
-      if (text.find('.') == std::string_view::npos &&
-          text.find('e') == std::string_view::npos &&
-          text.find('E') == std::string_view::npos) {
-        int64_t value = 0;
-        const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-        if (ec != std::errc{} || ptr != text.data() + text.size()) {
-          // Too large for int64: fall back to double rather than rejecting,
-          // matching what every SQL implementation does.
-          node->value = Value::Double(std::stod(std::string{text}));
-        } else {
-          node->value = Value::BigInt(value);
-        }
-      } else {
-        node->value = Value::Double(std::stod(std::string{text}));
+      int64_t integer = 0;
+      const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), integer);
+      if (ec == std::errc{} && ptr == text.data() + text.size()) {
+        node->value = Value::BigInt(integer);
+        return static_cast<Expr*>(node);
       }
+      // 19.99 is a DECIMAL and 1999e-2 a DOUBLE, as the standard has it. So is a
+      // number with too many digits for a DECIMAL.
+      if (text.find_first_of("eE") == std::string_view::npos) {
+        if (const std::optional<Value> exact = DecimalParseExact(text)) {
+          node->value = *exact;
+          return static_cast<Expr*>(node);
+        }
+      }
+      const double number = std::strtod(std::string{text}.c_str(), nullptr);
+      if (!std::isfinite(number)) {
+        return ErrorAt(token, "the number " + std::string{text} + " is too large");
+      }
+      node->value = Value::Double(number);
       return static_cast<Expr*>(node);
     }
 
@@ -308,6 +401,10 @@ Result<Expr*> Parser::ParsePrefix() {
           node->arguments = Intern(arguments);
         }
         SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "function call").status());
+        // Not a keyword: `COUNT(*) over` without a parenthesis is an alias.
+        if (Peek(1).type == TokenType::kLParen && MatchWord("over")) {
+          SLATE_ASSIGN_OR_RETURN(node->over, ParseWindow());
+        }
         return static_cast<Expr*>(node);
       }
 

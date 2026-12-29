@@ -1,5 +1,6 @@
 #include "schema.h"
 
+#include "../common/decimal.h"
 #include "../common/macros.h"
 
 #include <algorithm>
@@ -28,6 +29,13 @@ Result<Schema> Schema::Create(std::vector<Column> columns) {
   for (size_t i = 0; i < columns.size(); ++i) {
     if (columns[i].type == TypeId::kInvalid) {
       return Status::InvalidArgument("column '" + columns[i].name + "' has no type");
+    }
+    const uint32_t length = columns[i].max_length;
+    if (columns[i].type == TypeId::kDecimal &&
+        (DecimalPrecision(length) < 1 || DecimalPrecision(length) > kMaxDecimalDigits ||
+         DecimalScale(length) > DecimalPrecision(length))) {
+      return Status::InvalidArgument("column '" + columns[i].name +
+                                     "' has no valid DECIMAL precision and scale");
     }
     if (columns[i].name.empty()) {
       return Status::InvalidArgument("column " + std::to_string(i) + " has no name");
@@ -81,10 +89,7 @@ std::string Schema::ToString() const {
     if (i > 0) out += ", ";
     out += columns_[i].name;
     out += ' ';
-    out += TypeName(columns_[i].type);
-    if (columns_[i].type == TypeId::kVarchar && columns_[i].max_length > 0) {
-      out += "(" + std::to_string(columns_[i].max_length) + ")";
-    }
+    out += TypeText(columns_[i].type, columns_[i].max_length);
     if (!columns_[i].nullable) out += " NOT NULL";
   }
   out += ")";

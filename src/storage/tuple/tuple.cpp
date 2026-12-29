@@ -1,5 +1,6 @@
 #include "tuple.h"
 
+#include "../../common/decimal.h"
 #include "../../common/utf8.h"
 #include "../../common/macros.h"
 
@@ -140,6 +141,13 @@ Result<Tuple> Tuple::Build(const Schema& schema, std::span<const Value> values) 
         StoreU64(dst, bits);
         break;
       }
+      case TypeId::kDecimal: {
+        SLATE_ASSIGN_OR_RETURN(const Value scaled, DecimalFit(v, col.max_length));
+        const auto bits = static_cast<UInt128>(scaled.AsDecimal());
+        StoreU64(dst, static_cast<uint64_t>(bits));
+        StoreU64(dst + 8, static_cast<uint64_t>(bits >> 64));
+        break;
+      }
       default:
         return Status::Internal("unhandled fixed-width type in Tuple::Build");
     }
@@ -201,6 +209,10 @@ Result<Value> TupleRef::GetValue(const Schema& schema, column_id_t col) const {
       std::memcpy(&d, &bits, 8);
       return Value::Double(d);
     }
+    case TypeId::kDecimal:
+      return Value::Decimal(
+          static_cast<Int128>((static_cast<UInt128>(LoadU64(src + 8)) << 64) | LoadU64(src)),
+          static_cast<uint8_t>(DecimalScale(c.max_length)));
     default:
       return Status::Internal("unhandled fixed-width type in TupleRef::GetValue");
   }

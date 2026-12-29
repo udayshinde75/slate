@@ -83,8 +83,8 @@ class CatalogTest : public ::testing::Test {
 // slate_tables. That self-reference is what makes one header field enough to
 // bootstrap everything.
 TEST_F(CatalogTest, BootstrapsSelfDescribingSystemTables) {
-  EXPECT_EQ(catalog_->table_count(), 3u);
-  for (auto name : {kSysTablesName, kSysColumnsName, kSysIndexesName}) {
+  EXPECT_EQ(catalog_->table_count(), 5u);
+  for (auto name : {kSysTablesName, kSysColumnsName, kSysIndexesName, kSysConstraintsName, kSysViewsName}) {
     TableInfo* info = catalog_->GetTable(name);
     ASSERT_NE(info, nullptr) << name;
     EXPECT_GT(info->schema.column_count(), 0u) << name;
@@ -96,7 +96,7 @@ TEST_F(CatalogTest, BootstrapsSelfDescribingSystemTables) {
 
   // slate_tables must contain one row per table, itself included.
   TableInfo* sys = catalog_->GetTable(kSysTablesName);
-  EXPECT_EQ(sys->heap->CountTuples().value(), 3u);
+  EXPECT_EQ(sys->heap->CountTuples().value(), 5u);
 }
 
 TEST_F(CatalogTest, SystemTablesAreProtected) {
@@ -239,7 +239,7 @@ TEST_F(CatalogTest, ManyTablesSurviveReopen) {
         << "table " << i;
   }
   ASSERT_TRUE(Reopen()) << last_error_.ToString();
-  EXPECT_EQ(catalog_->table_count(), kTables + 3);
+  EXPECT_EQ(catalog_->table_count(), kTables + 5);
   for (int i = 0; i < kTables; ++i) {
     EXPECT_NE(catalog_->GetTable("table_" + std::to_string(i)), nullptr) << "table " << i;
   }

@@ -1,5 +1,6 @@
 #include "key_codec.h"
 
+#include "../common/decimal.h"
 #include "../common/macros.h"
 
 #include <algorithm>
@@ -109,6 +110,13 @@ Result<EncodedKey> EncodeKey(const KeySchema& schema, std::span<const Value> val
         case TypeId::kDouble:
           AppendDouble(v.AsDouble(), out);
           break;
+        case TypeId::kDecimal: {
+          SLATE_ASSIGN_OR_RETURN(const Value scaled, DecimalFit(v, col.length));
+          const auto bits = static_cast<UInt128>(scaled.AsDecimal());
+          AppendBigEndian(static_cast<uint64_t>(bits >> 64) ^ (1ull << 63), 8, out);
+          AppendBigEndian(static_cast<uint64_t>(bits), 8, out);
+          break;
+        }
         case TypeId::kVarchar:
         case TypeId::kText:
         case TypeId::kBlob:
@@ -190,7 +198,7 @@ Result<std::vector<Value>> DecodeKey(const KeySchema& schema, std::span<const st
     if (fixed > 0 || col.type == TypeId::kBoolean) {
       const size_t width = col.type == TypeId::kBoolean ? 1 : fixed;
       if (pos + width > encoded.size()) return Status::Corruption("encoded key truncated");
-      std::byte buf[8];
+      std::byte buf[16];
       for (size_t i = 0; i < width; ++i) buf[i] = at(pos + i);
       pos += width;
 
@@ -229,6 +237,13 @@ Result<std::vector<Value>> DecodeKey(const KeySchema& schema, std::span<const st
           double d;
           std::memcpy(&d, &bits, 8);
           values[col.column] = Value::Double(d);
+          break;
+        }
+        case TypeId::kDecimal: {
+          const UInt128 high = ReadBigEndian(buf, 8) ^ (1ull << 63);
+          values[col.column] =
+              Value::Decimal(static_cast<Int128>((high << 64) | ReadBigEndian(buf + 8, 8)),
+                             static_cast<uint8_t>(DecimalScale(col.length)));
           break;
         }
         default:

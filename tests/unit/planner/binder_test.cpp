@@ -342,7 +342,7 @@ TEST_F(BinderTest, Delete) {
 
 TEST_F(BinderTest, CreateTable) {
   EXPECT_EQ(Bind("CREATE TABLE t (a INTEGER, b VARCHAR(10) NOT NULL)"),
-            "(create-table t (a INTEGER) (b VARCHAR not-null))");
+            "(create-table t (a INTEGER) (b VARCHAR(10) not-null))");
   EXPECT_FALSE(BindError("CREATE TABLE users (a INTEGER)").ok()) << "users already exists";
   EXPECT_FALSE(BindError("CREATE TABLE t (a INTEGER, a INTEGER)").ok())
       << "duplicate column names";

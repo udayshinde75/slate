@@ -35,6 +35,7 @@
 #include <slate/status.h>
 
 #include "../buffer/buffer_pool_manager.h"
+#include "../common/foreign_key_action.h"
 #include "../recovery/recovery_manager.h"
 #include "../storage/table/table_heap.h"
 #include "schema.h"
@@ -53,16 +54,22 @@ namespace slate {
 inline constexpr table_oid_t kSysTablesOid = 1;
 inline constexpr table_oid_t kSysColumnsOid = 2;
 inline constexpr table_oid_t kSysIndexesOid = 3;
+inline constexpr table_oid_t kSysConstraintsOid = 4;   // from format version 3 on
+inline constexpr table_oid_t kSysViewsOid = 5;
 inline constexpr table_oid_t kFirstUserOid = 100;
 
 inline constexpr std::string_view kSysTablesName = "slate_tables";
 inline constexpr std::string_view kSysColumnsName = "slate_columns";
 inline constexpr std::string_view kSysIndexesName = "slate_indexes";
+inline constexpr std::string_view kSysConstraintsName = "slate_constraints";
+inline constexpr std::string_view kSysViewsName = "slate_views";
 
 // The hard-coded schemas that break the bootstrap cycle.
 const Schema& SysTablesSchema();
 const Schema& SysColumnsSchema();
 const Schema& SysIndexesSchema();
+const Schema& SysConstraintsSchema();
+const Schema& SysViewsSchema();
 
 bool IsSystemTable(std::string_view name);
 
@@ -76,12 +83,38 @@ struct IndexInfo {
   std::vector<column_id_t> key_columns;
 };
 
+// CHECK (text). Kept as it was written, and parsed again whenever the table is
+// written to.
+struct CheckInfo {
+  std::string name;
+  std::string text;
+};
+
+
+struct ForeignKeyInfo {
+  std::string name;
+  table_oid_t table = kInvalidTableOid;       // the one that refers
+  std::vector<column_id_t> columns;
+  table_oid_t ref_table = kInvalidTableOid;   // the one referred to
+  std::vector<column_id_t> ref_columns;       // together the key of a unique index
+  ForeignKeyAction on_delete = ForeignKeyAction::kNoAction;
+  ForeignKeyAction on_update = ForeignKeyAction::kNoAction;
+};
+
+struct ViewInfo {
+  uint32_t oid = 0;
+  std::string name;
+  std::string definition;   // the whole CREATE VIEW statement
+};
+
 struct TableInfo {
   table_oid_t oid = kInvalidTableOid;
   std::string name;  // as declared, case preserved
   Schema schema;
   page_id_t first_page_id = kInvalidPageId;
   std::unique_ptr<TableHeap> heap;
+  std::vector<CheckInfo> checks;
+  std::vector<ForeignKeyInfo> foreign_keys;
 
   // Roughly how many rows there are; -1 until somebody has counted. Kept up by
   // INSERT and DELETE but not by rollback, which is good enough for choosing a
@@ -107,7 +140,7 @@ struct StorageRef {
 struct DdlChanges {
   std::vector<StorageRef> created;
   std::vector<StorageRef> dropped;
-  size_t renames = 0;   // these move no storage, but undoing one changes the catalog
+  size_t renames = 0;   // and other changes that move no storage but have to be undone
 };
 
 class Catalog {
@@ -148,6 +181,23 @@ class Catalog {
   // same: the rows already stored are read with them.
   Status RenameColumns(table_oid_t oid, const Schema& schema, TxnContext* txn = nullptr);
 
+  // --- constraints --------------------------------------------------------
+  // Replaces all of a table's CHECKs and foreign keys. Neither looks at the rows.
+  Status SetConstraints(table_oid_t table, std::vector<CheckInfo> checks,
+                        std::vector<ForeignKeyInfo> foreign_keys, TxnContext* txn = nullptr);
+  // The foreign keys, of any table, that refer to this one.
+  [[nodiscard]] std::vector<const ForeignKeyInfo*> ReferencesTo(table_oid_t table);
+  // The unique index on exactly these columns, in any order, or null.
+  [[nodiscard]] IndexInfo* FindUniqueIndex(table_oid_t table, std::vector<column_id_t> columns);
+
+  // --- views --------------------------------------------------------------
+  // Tables and views share one set of names.
+  Status CreateView(std::string_view name, std::string_view definition,
+                    TxnContext* txn = nullptr);
+  Status DropView(std::string_view name, TxnContext* txn = nullptr);
+  [[nodiscard]] const ViewInfo* GetView(std::string_view name);
+  [[nodiscard]] std::vector<const ViewInfo*> Views();   // oldest first
+
   // Rebuilds everything held in memory from the system tables. Every TableInfo*
   // and IndexInfo* handed out before is invalid afterwards.
   Status Reload();
@@ -174,6 +224,10 @@ class Catalog {
   // unlogged, which is what the bootstrap needs (it runs before a log exists).
   void AttachLog(LogManager* log);
 
+  // Creates the system tables that a file from an older version lacks. True if
+  // there were any.
+  Result<bool> AddMissingSystemTables();
+
   Status Checkpoint();
 
  private:
@@ -188,6 +242,8 @@ class Catalog {
                        TxnContext* txn);
   Status WriteIndexRow(const IndexInfo& info, TxnContext* txn);
   Status LoadIndexes();
+  Status LoadConstraints();
+  Status LoadViews();
   Status WriteColumnRows(table_oid_t oid, const Schema& schema, TxnContext* txn);
   // Deletes the rows of system table `system` whose column `key` holds `oid`.
   Status DeleteRows(table_oid_t system, column_id_t key, uint32_t oid, TxnContext* txn);
@@ -203,6 +259,7 @@ class Catalog {
   std::unordered_map<table_oid_t, std::unique_ptr<TableInfo>> tables_;
   std::unordered_map<std::string, index_oid_t> index_name_index_;   // key is lowercased
   std::unordered_map<index_oid_t, std::unique_ptr<IndexInfo>> indexes_;
+  std::unordered_map<std::string, std::unique_ptr<ViewInfo>> views_;   // key is lowercased
   index_oid_t next_index_oid_ = kFirstUserOid;
   LogManager* log_ = nullptr;
   // txn_id is kCatalogTxnId, which analysis treats as permanently committed.

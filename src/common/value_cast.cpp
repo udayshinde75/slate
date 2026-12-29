@@ -1,5 +1,6 @@
 #include "value_cast.h"
 
+#include "decimal.h"
 #include "macros.h"
 
 #include <array>
@@ -16,9 +17,7 @@ namespace {
 constexpr int64_t kMicrosPerSecond = 1'000'000;
 constexpr int64_t kMicrosPerDay = 86'400 * kMicrosPerSecond;
 
-bool IsIntegral(TypeId type) noexcept {
-  return type == TypeId::kInteger || type == TypeId::kBigInt;
-}
+
 Status OutOfRangeFor(const Value& value, TypeId target) {
   return Status::OutOfRange(value.ToString() + " is out of range for " + TypeName(target));
 }
@@ -80,7 +79,21 @@ Value MakeIntegral(int64_t number, TypeId target) {
                                     : Value::BigInt(number);
 }
 
-Result<IndexBound> ConvertBound(const Value& value, bool inclusive, TypeId target, bool lower) {
+Result<Value> ToDecimal(const Value& value, int max_scale) {
+  switch (value.type()) {
+    case TypeId::kDecimal: return value;
+    case TypeId::kDouble:  return DecimalFromDouble(value.AsDouble(), max_scale);
+    // By its own shortest text: widened to a double, 0.1 is 0.10000000149011612.
+    case TypeId::kFloat:   return DecimalParse(value.ToString(), max_scale);
+    default: {
+      SLATE_ASSIGN_OR_RETURN(const int64_t number, value.GetBigInt());
+      return DecimalFromInteger(number);
+    }
+  }
+}
+
+Result<IndexBound> ConvertBound(const Value& value, bool inclusive, TypeId target,
+                                uint32_t length, bool lower) {
   IndexBound out;
   out.inclusive = inclusive;
   if (value.IsNull()) {   // comparing with NULL is never true
@@ -93,6 +106,41 @@ Result<IndexBound> ConvertBound(const Value& value, bool inclusive, TypeId targe
                                        : IndexBound::Kind::kUnbounded;
     return out;
   };
+
+  const auto rounding = lower ? DecimalRounding::kUp : DecimalRounding::kDown;
+  if (target == TypeId::kDecimal && IsNumeric(value.type())) {
+    Value exact = value;
+    if (IsFloating(value.type())) {
+      SLATE_ASSIGN_OR_RETURN(const double number, value.GetDouble());
+      if (std::isnan(number)) {
+        out.kind = IndexBound::Kind::kNothing;
+        return out;
+      }
+      const auto written = DecimalFromDouble(number);
+      if (!written.ok()) return beyond(number > 0);
+      exact = written.value();
+      // More digits than a DECIMAL holds, so it was rounded, either way.
+      if (exact.Compare(value) != 0) out.inclusive = true;
+    } else {
+      SLATE_ASSIGN_OR_RETURN(exact, ToDecimal(value, kMaxDecimalDigits));
+    }
+    auto rounded = DecimalRescale(exact, DecimalScale(length), rounding);
+    if (rounded.ok()) rounded = DecimalFit(rounded.value(), length);
+    if (!rounded.ok()) return beyond(exact.AsDecimal() > 0);
+    if (DecimalCompare(rounded.value(), exact) != 0) out.inclusive = true;
+    out.value = rounded.value();
+    return out;
+  }
+
+  if (IsIntegral(target) && value.type() == TypeId::kDecimal) {
+    SLATE_ASSIGN_OR_RETURN(const Value whole, DecimalRescale(value, 0, rounding));
+    const Int128 number = whole.AsDecimal();
+    if (number >= static_cast<Int128>(TypeCeiling(target))) return beyond(true);
+    if (number < static_cast<Int128>(TypeFloor(target))) return beyond(false);
+    if (DecimalCompare(whole, value) != 0) out.inclusive = true;
+    out.value = MakeIntegral(static_cast<int64_t>(number), target);
+    return out;
+  }
 
   if (IsIntegral(target) && IsNumeric(value.type())) {
     if (IsFloating(value.type())) {
@@ -127,7 +175,7 @@ Result<IndexBound> ConvertBound(const Value& value, bool inclusive, TypeId targe
       if (static_cast<double>(narrowed) != number) out.inclusive = true;
       out.value = Value::Float(narrowed);
     } else {
-      if (IsIntegral(value.type())) out.inclusive = true;
+      if (!IsFloating(value.type())) out.inclusive = true;
       out.value = Value::Double(number);
     }
     return out;
@@ -204,7 +252,7 @@ std::string FormatTimestamp(int64_t micros) {
   return out;
 }
 
-Result<Value> ParseValue(std::string_view text, TypeId target) {
+Result<Value> ParseValue(std::string_view text, TypeId target, uint32_t length) {
   const auto malformed = [&] {
     return Status::InvalidArgument("'" + std::string{text} + "' is not a valid " +
                                    TypeName(target));
@@ -226,6 +274,11 @@ Result<Value> ParseValue(std::string_view text, TypeId target) {
       trimmed.remove_prefix(1);
     }
     if (trimmed.empty()) return malformed();
+    if (target == TypeId::kDecimal) {
+      auto parsed = DecimalParse(trimmed, length == 0 ? kMaxDecimalDigits : DecimalScale(length));
+      if (parsed.ok()) return DecimalFit(parsed.value(), length);
+      return parsed.status().code() == StatusCode::kOutOfRange ? parsed.status() : malformed();
+    }
     if (!IsFloating(target)) {
       int64_t whole = 0;
       const auto [end, error] =
@@ -262,9 +315,14 @@ bool IsAssignable(TypeId from, TypeId to) noexcept {
          (from == TypeId::kTimestamp && to == TypeId::kDate);
 }
 
-Result<Value> CastValue(const Value& value, TypeId target) {
+Result<Value> CastValue(const Value& value, TypeId target, uint32_t length) {
   if (value.IsNull()) return Value::Null(target);
   const TypeId from = value.type();
+  if (target == TypeId::kDecimal && IsNumeric(from)) {
+    const auto exact = ToDecimal(value, length == 0 ? kMaxDecimalDigits : DecimalScale(length));
+    if (!exact.ok()) return OutOfRangeFor(value, target);
+    return DecimalFit(exact.value(), length);
+  }
   if (from == target) return value;
 
   if (IsVariableLength(from)) {
@@ -303,6 +361,15 @@ Result<Value> CastValue(const Value& value, TypeId target) {
       }
       return MakeIntegral(static_cast<int64_t>(rounded), target);
     }
+    if (from == TypeId::kDecimal) {
+      SLATE_ASSIGN_OR_RETURN(const Value rounded, DecimalRescale(value, 0));
+      const Int128 number = rounded.AsDecimal();
+      if (number < std::numeric_limits<int64_t>::min() ||
+          number > std::numeric_limits<int64_t>::max()) {
+        return OutOfRangeFor(value, target);
+      }
+      return FromInt64(static_cast<int64_t>(number), value, target);
+    }
     SLATE_ASSIGN_OR_RETURN(const int64_t number, value.GetBigInt());
     return FromInt64(number, value, target);
   } else if (from == TypeId::kDate && target == TypeId::kTimestamp) {
@@ -328,14 +395,9 @@ void AppendHashKey(const Value& value, std::string* out) {
   } else if (value.type() == TypeId::kDate) {   // equal to midnight of that day
     text = FormatTimestamp(static_cast<int64_t>(value.AsInteger()) * kMicrosPerDay);
   } else if (IsFloating(value.type())) {
-    // 1.0 must equal the integer 1, and -0.0 must equal 0.0.
-    const double number = value.GetDouble().value();
-    if (number == std::trunc(number) && number >= TypeFloor(TypeId::kBigInt) &&
-        number < TypeCeiling(TypeId::kBigInt)) {
-      text = std::to_string(static_cast<int64_t>(number));
-    } else {
-      text = Value::Double(number).ToString();
-    }
+    text = DoubleHashText(value.GetDouble().value());
+  } else if (value.type() == TypeId::kDecimal) {
+    text = DecimalHashText(value);
   } else {
     text = value.ToString();
   }
@@ -345,17 +407,26 @@ void AppendHashKey(const Value& value, std::string* out) {
   *out += text;
 }
 
-Result<IndexBound> LowerIndexBound(const Value& value, bool inclusive, TypeId target) {
-  return ConvertBound(value, inclusive, target, /*lower=*/true);
+Result<IndexBound> LowerIndexBound(const Value& value, bool inclusive, TypeId target,
+                                   uint32_t length) {
+  return ConvertBound(value, inclusive, target, length, /*lower=*/true);
 }
-Result<IndexBound> UpperIndexBound(const Value& value, bool inclusive, TypeId target) {
-  return ConvertBound(value, inclusive, target, /*lower=*/false);
+Result<IndexBound> UpperIndexBound(const Value& value, bool inclusive, TypeId target,
+                                   uint32_t length) {
+  return ConvertBound(value, inclusive, target, length, /*lower=*/false);
 }
 
-Result<std::optional<Value>> EqualityIndexKey(const Value& value, TypeId target) {
-  if (value.IsNull()) return std::optional<Value>{};
-  if (value.type() == target) return std::optional<Value>{value};
-  auto converted = CastValue(value, target);
+Result<std::optional<Value>> EqualityIndexKey(const Value& original, TypeId target,
+                                              uint32_t length) {
+  if (original.IsNull()) return std::optional<Value>{};
+  if (original.type() == target && target != TypeId::kDecimal) {
+    return std::optional<Value>{original};
+  }
+  // A FLOAT compares as the double it widens to, not as the text it prints.
+  const Value value = original.type() == TypeId::kFloat && target == TypeId::kDecimal
+                          ? Value::Double(static_cast<double>(original.AsFloat()))
+                          : original;
+  auto converted = CastValue(value, target, length);
   if (!converted.ok()) {
     if (converted.status().code() == StatusCode::kOutOfRange) return std::optional<Value>{};
     return std::move(converted).status();

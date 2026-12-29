@@ -77,9 +77,10 @@ Result<DatabaseHeader> DatabaseHeader::DecodeFromPage(std::span<const std::byte>
 
   DatabaseHeader h;
   h.format_version = LoadU32(p + kOffVersion);
-  if (h.format_version != kFormatVersion) {
+  if (h.format_version < kOldestReadableVersion || h.format_version > kFormatVersion) {
     return Status::Corruption("unsupported format version " +
-                              std::to_string(h.format_version) + "; this build reads version " +
+                              std::to_string(h.format_version) + "; this build reads versions " +
+                              std::to_string(kOldestReadableVersion) + " to " +
                               std::to_string(kFormatVersion));
   }
 

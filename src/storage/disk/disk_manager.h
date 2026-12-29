@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -24,6 +25,9 @@
 namespace slate {
 
 struct DiskManagerOptions {
+  // Called with the header of an existing file, already locked, before the file
+  // is marked as in use. If it fails nothing has been written, and Open fails.
+  std::function<Status(const DatabaseHeader&)> before_use;
   bool create_if_missing = true;
   bool error_if_exists   = false;
   SyncMode sync_mode     = SyncMode::kFull;

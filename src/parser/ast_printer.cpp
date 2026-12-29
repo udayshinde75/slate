@@ -11,6 +11,7 @@
 namespace slate {
 namespace {
 
+void PrintWindow(const WindowSpec& window, std::string* out);
 void PrintExpr(const Expr* expr, std::string* out);
 
 void PrintSelect(const SelectStmt* stmt, std::string* out);
@@ -163,8 +164,7 @@ void PrintExpr(const Expr* expr, std::string* out) {
       *out += "(cast ";
       PrintExpr(cast->operand, out);
       *out += ' ';
-      *out += TypeName(cast->target);
-      if (cast->length > 0) *out += "(" + std::to_string(cast->length) + ")";
+      *out += TypeText(cast->target, cast->length);
       *out += ')';
       break;
     }
@@ -181,6 +181,7 @@ void PrintExpr(const Expr* expr, std::string* out) {
           PrintExpr(argument, out);
         }
       }
+      if (call->over != nullptr) PrintWindow(*call->over, out);
       *out += ')';
       break;
     }
@@ -188,6 +189,43 @@ void PrintExpr(const Expr* expr, std::string* out) {
       *out += "<expr>";
       break;
   }
+}
+
+void PrintWindow(const WindowSpec& window, std::string* out) {
+  *out += " (over";
+  if (!window.partition_by.empty()) {
+    *out += " (partition";
+    for (const Expr* key : window.partition_by) {
+      *out += ' ';
+      PrintExpr(key, out);
+    }
+    *out += ')';
+  }
+  if (!window.order_by.empty()) {
+    *out += " (order";
+    for (const OrderByItem& item : window.order_by) {
+      *out += ' ';
+      PrintExpr(item.expr, out);
+      if (item.descending) *out += " desc";
+    }
+    *out += ')';
+  }
+  // Two calls are the same one if they print alike, so nothing may be left out.
+  const WindowFrame& frame = window.frame;
+  *out += frame.rows ? " (rows" : " (range";
+  for (const auto& [bound, offset] : {std::pair{frame.start, frame.start_offset},
+                                      std::pair{frame.end, frame.end_offset}}) {
+    *out += ' ';
+    if (offset != nullptr) PrintExpr(offset, out);
+    switch (bound) {
+      case WindowFrame::Bound::kUnboundedPreceding: *out += "first"; break;
+      case WindowFrame::Bound::kPreceding:          *out += "-preceding"; break;
+      case WindowFrame::Bound::kCurrentRow:         *out += "current"; break;
+      case WindowFrame::Bound::kFollowing:          *out += "-following"; break;
+      case WindowFrame::Bound::kUnboundedFollowing: *out += "last"; break;
+    }
+  }
+  *out += "))";
 }
 
 void PrintSelect(const SelectStmt* stmt, std::string* out) {
@@ -340,8 +378,7 @@ std::string ToSExpression(const Statement* statement) {
         out += " (";
         out += std::string{column.name};
         out += ' ';
-        out += TypeName(column.type);
-        if (column.length > 0) out += "(" + std::to_string(column.length) + ")";
+        out += TypeText(column.type, column.length);
         if (!column.nullable) out += " not-null";
         if (column.primary_key) out += " pk";
         if (column.unique) out += " unique";
@@ -356,6 +393,17 @@ std::string ToSExpression(const Statement* statement) {
         out += std::string{column};
         out += ')';
       }
+      for (const ConstraintDef& constraint : stmt->constraints) {
+        if (!constraint.check.empty()) {
+          out += " (check " + std::string{constraint.check} + ")";
+          continue;
+        }
+        out += " (foreign-key";
+        for (std::string_view column : constraint.columns) out += " " + std::string{column};
+        out += " -> " + std::string{constraint.ref_table};
+        for (std::string_view column : constraint.ref_columns) out += " " + std::string{column};
+        out += ')';
+      }
       out += ')';
       break;
     }
@@ -368,6 +416,14 @@ std::string ToSExpression(const Statement* statement) {
       out += "(alter-table ";
       out += std::string{static_cast<const AlterTableStmt*>(statement)->table};
       out += ')';
+      break;
+    case NodeType::kCreateViewStmt: {
+      const auto* stmt = static_cast<const CreateViewStmt*>(statement);
+      out += "(create-view " + std::string{stmt->view} + " " + ToSExpression(stmt->query) + ")";
+      break;
+    }
+    case NodeType::kDropViewStmt:
+      out += "(drop-view " + std::string{static_cast<const DropViewStmt*>(statement)->view} + ")";
       break;
     case NodeType::kDropIndexStmt:
       out += "(drop-index ";

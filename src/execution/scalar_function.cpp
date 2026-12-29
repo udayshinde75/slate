@@ -1,5 +1,6 @@
 #include "scalar_function.h"
 
+#include "../common/decimal.h"
 #include "../common/macros.h"
 #include "../common/utf8.h"
 #include "../common/value_cast.h"
@@ -42,18 +43,31 @@ Result<Value> Cast(const Value& value, const BoundFunction* cast, const EvalCont
     SLATE_ASSIGN_OR_RETURN(const Value owned, OwnString(std::move(text), context));
     return CastValue(owned, target);
   }
-  if (IsVariableLength(from)) return ParseValue(value.AsString(), target);
+  if (IsVariableLength(from)) return ParseValue(value.AsString(), target, cast->length);
   if (from == TypeId::kBoolean && IsNumeric(target)) {
-    return CastValue(Value::BigInt(value.AsBoolean() ? 1 : 0), target);
+    return CastValue(Value::BigInt(value.AsBoolean() ? 1 : 0), target, cast->length);
   }
-  if (target == TypeId::kBoolean && (from == TypeId::kInteger || from == TypeId::kBigInt)) {
+  if (target == TypeId::kBoolean && IsIntegral(from)) {
     SLATE_ASSIGN_OR_RETURN(const int64_t number, value.GetBigInt());
     return Value::Boolean(number != 0);
   }
-  return CastValue(value, target);
+  return CastValue(value, target, cast->length);
+}
+
+Result<Value> RoundDecimal(const Value& value, int64_t digits) {
+  if (digits >= value.scale()) return value;
+  if (digits >= 0) return DecimalRescale(value, static_cast<int>(digits));
+  // To tens, hundreds and so on: move the point, round there, and move it back.
+  if (value.scale() - digits > kMaxDecimalDigits) return Value::Decimal(0, 0);
+  const Value moved =
+      Value::Decimal(value.AsDecimal(), static_cast<uint8_t>(value.scale() - digits));
+  SLATE_ASSIGN_OR_RETURN(const Value rounded, DecimalRescale(moved, 0));
+  SLATE_ASSIGN_OR_RETURN(const Value scaled, DecimalRescale(rounded, static_cast<int>(-digits)));
+  return Value::Decimal(scaled.AsDecimal(), 0);
 }
 
 Result<Value> Round(const Value& value, int64_t digits) {
+  if (value.type() == TypeId::kDecimal) return RoundDecimal(value, digits);
   if (!IsFloating(value.type())) {
     SLATE_ASSIGN_OR_RETURN(const int64_t number, value.GetBigInt());
     if (digits >= 0) return Value::BigInt(number);
@@ -195,6 +209,9 @@ Result<Value> EvaluateFunction(const BoundFunction* function, const EvalContext&
         SLATE_ASSIGN_OR_RETURN(const double number, first.GetDouble());
         return Value::Double(std::fabs(number));
       }
+      if (first.type() == TypeId::kDecimal) {
+        return first.AsDecimal() < 0 ? DecimalNegate(first) : first;
+      }
       SLATE_ASSIGN_OR_RETURN(const int64_t number, first.GetBigInt());
       if (number == std::numeric_limits<int64_t>::min()) {
         return Status::OutOfRange("ABS result out of range");
@@ -212,6 +229,11 @@ Result<Value> EvaluateFunction(const BoundFunction* function, const EvalContext&
     case ScalarFunction::kFloor:
     case ScalarFunction::kCeil: {
       SLATE_RETURN_IF_ERROR(need_number(first));
+      if (first.type() == TypeId::kDecimal) {
+        return DecimalRescale(first, 0, function->function == ScalarFunction::kFloor
+                                            ? DecimalRounding::kDown
+                                            : DecimalRounding::kUp);
+      }
       if (!IsFloating(first.type())) return CastValue(first, TypeId::kBigInt);
       SLATE_ASSIGN_OR_RETURN(const double number, first.GetDouble());
       return Value::Double(function->function == ScalarFunction::kFloor ? std::floor(number)

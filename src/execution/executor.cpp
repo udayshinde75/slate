@@ -1,5 +1,8 @@
 #include "executor.h"
 
+#include "aggregate_state.h"
+#include "window_executor.h"
+#include "../common/decimal.h"
 #include "../common/macros.h"
 #include "../common/value_cast.h"
 #include "../index/b_plus_tree.h"
@@ -100,6 +103,18 @@ Result<EncodedKey> EncodeIndexEntry(const KeySchema& key_schema, const std::vect
   return key;
 }
 
+// How an index on these columns encodes its keys. A KeyColumn's ordinal is the
+// position within the KEY, not within the row.
+Result<KeySchema> IndexKeySchema(const Schema& schema, const std::vector<column_id_t>& columns) {
+  std::vector<KeyColumn> key;
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const Column& column = schema.column(columns[i]);
+    key.push_back(KeyColumn{static_cast<column_id_t>(i), column.type, SortOrder::kAscending,
+                            NullOrder::kNullsFirst, column.max_length});
+  }
+  return KeySchema::Create(std::move(key));
+}
+
 // --- Index scan -------------------------------------------------------------
 //
 // Looks the key up in the B+ tree and fetches the one matching row, instead of
@@ -119,15 +134,8 @@ class IndexScanExecutor final : public Executor {
   }
 
   Status Init() override {
-    std::vector<KeyColumn> key_columns;
-    for (size_t i = 0; i < plan_->index->key_columns.size(); ++i) {
-      const Column& definition =
-          plan_->table->schema.column(plan_->index->key_columns[i]);
-      // Position within the KEY, not within the row -- see CREATE INDEX.
-      key_columns.push_back(KeyColumn{static_cast<column_id_t>(i), definition.type,
-                                      SortOrder::kAscending, NullOrder::kNullsFirst});
-    }
-    SLATE_ASSIGN_OR_RETURN(key_schema_, KeySchema::Create(std::move(key_columns)));
+    SLATE_ASSIGN_OR_RETURN(key_schema_,
+                           IndexKeySchema(plan_->table->schema, plan_->index->key_columns));
 
     EvalContext eval;
     eval.parameters = context_.parameters;
@@ -141,7 +149,8 @@ class IndexScanExecutor final : public Executor {
       SLATE_ASSIGN_OR_RETURN(const Value value,
                              ExpressionEvaluator::Evaluate(plan_->key_values[i], eval));
       SLATE_ASSIGN_OR_RETURN(const std::optional<Value> key,
-                             EqualityIndexKey(value, key_schema_.columns()[i].type));
+                             EqualityIndexKey(value, key_schema_.columns()[i].type,
+                                              key_schema_.columns()[i].length));
       if (!key.has_value()) return Status::Ok();   // nothing stored can equal it
       prefix.push_back(*key);
     }
@@ -158,7 +167,8 @@ class IndexScanExecutor final : public Executor {
       SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(plan_->lower, eval));
       SLATE_ASSIGN_OR_RETURN(const IndexBound bound,
                              LowerIndexBound(value, plan_->lower_inclusive,
-                                             key_schema_.columns()[prefix.size()].type));
+                                             key_schema_.columns()[prefix.size()].type,
+                                             key_schema_.columns()[prefix.size()].length));
       if (bound.kind == IndexBound::Kind::kNothing) return Status::Ok();
       if (bound.kind == IndexBound::Kind::kValue) {
         std::vector<Value> lower_values = prefix;
@@ -172,7 +182,8 @@ class IndexScanExecutor final : public Executor {
       SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(plan_->upper, eval));
       SLATE_ASSIGN_OR_RETURN(const IndexBound bound,
                              UpperIndexBound(value, plan_->upper_inclusive,
-                                             key_schema_.columns()[prefix.size()].type));
+                                             key_schema_.columns()[prefix.size()].type,
+                                             key_schema_.columns()[prefix.size()].length));
       if (bound.kind == IndexBound::Kind::kNothing) return Status::Ok();
       if (bound.kind == IndexBound::Kind::kValue) {
         std::vector<Value> upper_values = prefix;
@@ -570,18 +581,8 @@ class SortExecutor final : public Executor {
           failure = left.ok() ? right.status() : left.status();
           return false;
         }
-        // NULLs sort first ascending, last descending -- consistent with the
-        // key codec, so an index-ordered scan and a sort agree.
-        if (left.value().IsNull() && right.value().IsNull()) continue;
-        if (left.value().IsNull()) return !key.descending;
-        if (right.value().IsNull()) return key.descending;
-
-        const Trilean less =
-            ExpressionEvaluator::CompareValues(BinaryOp::kLess, left.value(), right.value());
-        const Trilean greater =
-            ExpressionEvaluator::CompareValues(BinaryOp::kGreater, left.value(), right.value());
-        if (less == Trilean::kTrue) return !key.descending;
-        if (greater == Trilean::kTrue) return key.descending;
+        const int order = CompareForSort(left.value(), right.value());
+        if (order != 0) return key.descending ? order > 0 : order < 0;
       }
       return false;
     });
@@ -1027,7 +1028,7 @@ class AggregateExecutor final : public Executor {
         Accumulator& accumulator = it->second.accumulators[i];
 
         if (spec.kind == AggregateKind::kCountStar) {
-          ++accumulator.count;
+          ++accumulator.state.count;
           continue;
         }
         SLATE_ASSIGN_OR_RETURN(const Value value,
@@ -1043,34 +1044,7 @@ class AggregateExecutor final : public Executor {
           if (!accumulator.seen.insert(std::move(seen)).second) continue;
         }
 
-        ++accumulator.count;
-        if (spec.kind == AggregateKind::kSum || spec.kind == AggregateKind::kAvg) {
-          SLATE_ASSIGN_OR_RETURN(const double number, value.GetDouble());
-          accumulator.sum += number;
-          // Kept exactly as well: a double cannot hold every BIGINT.
-          if (spec.kind == AggregateKind::kSum && spec.type == TypeId::kBigInt) {
-            SLATE_ASSIGN_OR_RETURN(const int64_t integer, value.GetBigInt());
-            if (__builtin_add_overflow(accumulator.integer_sum, integer,
-                                       &accumulator.integer_sum)) {
-              return Status::OutOfRange("SUM is out of range for BIGINT");
-            }
-          }
-        } else if (spec.kind == AggregateKind::kMin || spec.kind == AggregateKind::kMax) {
-          const bool take = !accumulator.has_extreme ||
-                            ExpressionEvaluator::CompareValues(
-                                spec.kind == AggregateKind::kMin ? BinaryOp::kLess
-                                                                 : BinaryOp::kGreater,
-                                value, accumulator.extreme) == Trilean::kTrue;
-          if (take) {
-            accumulator.has_extreme = true;
-            if (IsVariableLength(value.type())) {
-              accumulator.extreme_storage = std::string{value.AsString()};
-              accumulator.extreme = Value::Varchar(accumulator.extreme_storage);
-            } else {
-              accumulator.extreme = value;
-            }
-          }
-        }
+        SLATE_RETURN_IF_ERROR(accumulator.state.Add(spec, value));
       }
     }
 
@@ -1098,39 +1072,9 @@ class AggregateExecutor final : public Executor {
                                : row.Own(key.AsString()));
     }
     for (size_t i = 0; i < plan_->aggregates.size(); ++i) {
-      const LogicalAggregate::Aggregate& spec = plan_->aggregates[i];
-      const Accumulator& accumulator = group.accumulators[i];
-      switch (spec.kind) {
-        case AggregateKind::kCount:
-        case AggregateKind::kCountStar:
-          row.values.push_back(Value::BigInt(static_cast<int64_t>(accumulator.count)));
-          break;
-        case AggregateKind::kSum:
-          // SUM over no rows is NULL, not 0. COUNT is the only aggregate that
-          // returns a number when it saw nothing.
-          row.values.push_back(accumulator.count == 0
-                                   ? Value::Null(spec.type)
-                                   : (spec.type == TypeId::kBigInt
-                                          ? Value::BigInt(accumulator.integer_sum)
-                                          : Value::Double(accumulator.sum)));
-          break;
-        case AggregateKind::kAvg:
-          row.values.push_back(accumulator.count == 0
-                                   ? Value::Null(TypeId::kDouble)
-                                   : Value::Double(accumulator.sum /
-                                                   static_cast<double>(accumulator.count)));
-          break;
-        case AggregateKind::kMin:
-        case AggregateKind::kMax:
-          if (!accumulator.has_extreme) {
-            row.values.push_back(Value::Null(spec.type));
-          } else if (IsVariableLength(accumulator.extreme.type())) {
-            row.values.push_back(row.Own(accumulator.extreme.AsString()));
-          } else {
-            row.values.push_back(accumulator.extreme);
-          }
-          break;
-      }
+      SLATE_ASSIGN_OR_RETURN(const Value value,
+                             group.accumulators[i].state.Finish(plan_->aggregates[i], &row));
+      row.values.push_back(value);
     }
     return std::optional<Row>{std::move(row)};
   }
@@ -1139,12 +1083,7 @@ class AggregateExecutor final : public Executor {
 
  private:
   struct Accumulator {
-    uint64_t count = 0;
-    double sum = 0;
-    int64_t integer_sum = 0;
-    Value extreme;
-    std::string extreme_storage;
-    bool has_extreme = false;
+    AggregateState state;
     std::set<std::string> seen;    // COUNT(DISTINCT x) only
   };
   struct Group {
@@ -1336,6 +1275,11 @@ Result<std::unique_ptr<Executor>> BuildRead(const LogicalOp* op, const Execution
       return std::unique_ptr<Executor>{
           std::make_unique<SortExecutor>(std::move(child), sort->keys, *schema, context)};
     }
+    case LogicalOpType::kWindow: {
+      SLATE_ASSIGN_OR_RETURN(auto child, BuildRead(op->children[0].get(), context, schema, group_keys, chosen_join));
+      return MakeWindowExecutor(std::move(child), static_cast<const LogicalWindow*>(op), *schema,
+                                context, *group_keys);
+    }
     case LogicalOpType::kLimit: {
       const auto* limit = static_cast<const LogicalLimit*>(op);
       SLATE_ASSIGN_OR_RETURN(auto child, BuildRead(op->children[0].get(), context, schema, group_keys, chosen_join));
@@ -1440,7 +1384,7 @@ Result<std::vector<Value>> EvaluateInsertRow(const std::vector<BoundExpr*>& valu
 Status CoerceRow(const Schema& schema, std::vector<Value>* row) {
   for (size_t i = 0; i < row->size(); ++i) {
     const Column& column = schema.column(static_cast<column_id_t>(i));
-    auto converted = CastValue((*row)[i], column.type);
+    auto converted = CastValue((*row)[i], column.type, column.max_length);
     if (!converted.ok()) {
       return Status{converted.status().code(),
                     "column '" + column.name + "': " + std::string{converted.status().message()}};
@@ -1475,17 +1419,10 @@ Status ApplyToIndexes(TableInfo* table, const std::vector<Value>& row, const RID
         })) {
       continue;
     }
-    std::vector<KeyColumn> key_columns;
     std::vector<Value> key_values;
-    for (size_t i = 0; i < index->key_columns.size(); ++i) {
-      const column_id_t column = index->key_columns[i];
-      const Column& definition = table->schema.column(column);
-      // Position within the KEY, not within the row -- see CREATE INDEX.
-      key_columns.push_back(KeyColumn{static_cast<column_id_t>(i), definition.type,
-                                      SortOrder::kAscending, NullOrder::kNullsFirst});
-      key_values.push_back(row[column]);
-    }
-    SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, KeySchema::Create(std::move(key_columns)));
+    for (const column_id_t column : index->key_columns) key_values.push_back(row[column]);
+    SLATE_ASSIGN_OR_RETURN(KeySchema key_schema,
+                           IndexKeySchema(table->schema, index->key_columns));
     SLATE_ASSIGN_OR_RETURN(EncodedKey key,
                            EncodeIndexEntry(key_schema, key_values, index->is_unique, rid));
 
@@ -1546,17 +1483,7 @@ Result<uint64_t> BuildIndex(TableInfo* table, const std::string& name,
   // The key schema comes from the indexed columns' types, so an index on
   // (a, b) sorts by a then b -- which is what makes a composite index
   // usable for a prefix of its columns.
-  std::vector<KeyColumn> key_columns;
-  // KeyColumn's ordinal indexes the KEY VALUE array, not the table's
-  // schema -- so it is the position within this index, not the column's
-  // position in the row. Passing the table ordinal made a composite index
-  // on (id, age) ask for key value 2 when only 2 were supplied.
-  for (size_t i = 0; i < columns.size(); ++i) {
-    key_columns.push_back(KeyColumn{static_cast<column_id_t>(i),
-                                    table->schema.column(columns[i]).type,
-                                    SortOrder::kAscending, NullOrder::kNullsFirst});
-  }
-  SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, KeySchema::Create(std::move(key_columns)));
+  SLATE_ASSIGN_OR_RETURN(KeySchema key_schema, IndexKeySchema(table->schema, columns));
 
   // Before the build rather than after it: CreateIndex checks too, but only
   // once the whole table has been read.
@@ -1608,14 +1535,14 @@ Result<uint64_t> BuildIndex(TableInfo* table, const std::string& name,
 
 // A column's DEFAULT as the catalog keeps it; nothing for DEFAULT NULL, which is
 // what having none already means.
-Result<std::optional<std::string>> DefaultText(const BoundExpr* expr, TypeId type) {
+Result<std::optional<std::string>> DefaultText(const BoundExpr* expr, const Column& column) {
   if (expr == nullptr) return std::optional<std::string>{};
   std::deque<std::string> strings;
   EvalContext eval;
   eval.string_arena = &strings;
   SLATE_ASSIGN_OR_RETURN(const Value value, ExpressionEvaluator::Evaluate(expr, eval));
   if (value.IsNull()) return std::optional<std::string>{};
-  SLATE_ASSIGN_OR_RETURN(const Value stored, CastValue(value, type));
+  SLATE_ASSIGN_OR_RETURN(const Value stored, CastValue(value, column.type, column.max_length));
   return std::optional<std::string>{ValueText(stored)};
 }
 
@@ -1632,31 +1559,420 @@ Status DropTable(const std::string& name, const ExecutionContext& context) {
   return Status::Ok();
 }
 
+// --- constraints -------------------------------------------------------------
+
+Status MeetsChecks(const TableInfo* table, const std::vector<BoundCheck>& checks,
+                   const std::vector<Value>& row) {
+  if (checks.empty()) return Status::Ok();
+  std::deque<std::string> strings;
+  EvalContext eval;
+  eval.schema = &table->schema;
+  eval.row_values = row;
+  eval.string_arena = &strings;
+  for (const BoundCheck& check : checks) {
+    SLATE_ASSIGN_OR_RETURN(const Trilean verdict,
+                           ExpressionEvaluator::EvaluatePredicate(check.condition, eval));
+    // UNKNOWN passes, unlike in WHERE: a NULL breaks no rule but NOT NULL.
+    if (verdict == Trilean::kFalse) {
+      return Status{StatusCode::kConstraintViolation, "a row of '" + table->name +
+                                                          "' fails CHECK constraint '" +
+                                                          check.name + "'"};
+    }
+  }
+  return Status::Ok();
+}
+
+// A set of keys, with whatever they are to be changed to. Owns its strings.
+class KeySet {
+ public:
+  struct Entry {
+    std::vector<Value> key;
+    std::vector<Value> replacement;
+  };
+  // Ignores a key with a NULL in it, which refers to nothing.
+  void Add(const std::vector<Value>& row, const std::vector<column_id_t>& columns,
+           const std::vector<Value>* new_row = nullptr) {
+    std::string text;
+    if (!TextOf(row, columns, &text)) return;
+    auto [it, added] = entries_.try_emplace(std::move(text));
+    if (!added) return;
+    for (const column_id_t column : columns) {
+      it->second.key.push_back(Own(row[column]));
+      if (new_row != nullptr) it->second.replacement.push_back(Own((*new_row)[column]));
+    }
+  }
+  [[nodiscard]] const Entry* Find(const std::vector<Value>& row,
+                                  const std::vector<column_id_t>& columns) const {
+    std::string text;
+    if (!TextOf(row, columns, &text)) return nullptr;
+    const auto it = entries_.find(text);
+    return it == entries_.end() ? nullptr : &it->second;
+  }
+  static bool TextOf(const std::vector<Value>& row, const std::vector<column_id_t>& columns,
+                     std::string* text) {
+    for (const column_id_t column : columns) {
+      if (row[column].IsNull()) return false;
+      AppendHashKey(row[column], text);
+    }
+    return true;
+  }
+  [[nodiscard]] std::map<std::string, Entry>& entries() { return entries_; }
+
+ private:
+  Value Own(const Value& value) {
+    if (value.IsNull() || !IsVariableLength(value.type())) return value;
+    strings_.emplace_back(value.AsString());
+    return Value::Varchar(strings_.back());
+  }
+  std::map<std::string, Entry> entries_;
+  std::deque<std::string> strings_;
+};
+
+// Writes rows, and does what the tables' constraints ask in return.
+//
+// Foreign keys are judged once the whole statement is done, so its rows may refer
+// to each other in any order. Rows that refer to a changed one are changed in
+// turn from a queue: one row can lead to another through a chain of any length.
+class RowWriter {
+ public:
+  RowWriter(const ExecutionContext& context, QueryResult* result)
+      : context_(context), result_(result) {}
+
+  struct Change {
+    std::vector<Value> values;
+    std::deque<std::string> strings;   // stable addresses; see EvaluateInsertRow
+    std::optional<Tuple> tuple;
+  };
+  using Targets = std::vector<std::pair<RID, Row>>;
+
+  Status Insert(TableInfo* table, std::vector<Value>* values) {
+    SLATE_RETURN_IF_ERROR(CoerceRow(table->schema, values));
+    SLATE_RETURN_IF_ERROR(Check(table, *values));
+    SLATE_RETURN_IF_ERROR(InsertRow(table, values, context_, result_));
+    for (const ForeignKeyInfo& key : table->foreign_keys) {
+      doubtful_[&key].Add(*values, key.columns);
+    }
+    return Status::Ok();
+  }
+
+  // Every new row is checked before any is written, and every old index entry
+  // removed before any new one is added. Row by row, `SET id = id + 1` on a unique
+  // column would collide with the neighbour not yet moved.
+  Status Update(TableInfo* table, const Targets& targets, std::deque<Change>* changes,
+                const std::vector<column_id_t>& columns) {
+    TxnContext* txn = context_.txn != nullptr ? &context_.txn->context() : nullptr;
+    for (Change& change : *changes) {
+      SLATE_RETURN_IF_ERROR(CoerceRow(table->schema, &change.values));
+      SLATE_ASSIGN_OR_RETURN(change.tuple, Tuple::Build(table->schema, change.values));
+      SLATE_RETURN_IF_ERROR(Check(table, change.values));
+    }
+    for (const auto& [rid, row] : targets) {
+      SLATE_RETURN_IF_ERROR(ApplyToIndexes(table, row.values, rid, context_,
+                                           /*inserting=*/false, &columns));
+    }
+    for (size_t i = 0; i < targets.size(); ++i) {
+      const RID rid = targets[i].first;
+      SLATE_RETURN_IF_ERROR(table->heap->UpdateTuple(rid, *(*changes)[i].tuple, txn));
+      SLATE_RETURN_IF_ERROR(ApplyToIndexes(table, (*changes)[i].values, rid, context_,
+                                           /*inserting=*/true, &columns));
+    }
+
+    const auto touched = [&](const std::vector<column_id_t>& key) {
+      return std::any_of(key.begin(), key.end(), [&](column_id_t c) {
+        return std::find(columns.begin(), columns.end(), c) != columns.end();
+      });
+    };
+    for (const ForeignKeyInfo& key : table->foreign_keys) {
+      if (!touched(key.columns)) continue;
+      for (const Change& change : *changes) doubtful_[&key].Add(change.values, key.columns);
+    }
+    for (const ForeignKeyInfo* key : References(table)) {
+      if (!touched(key->ref_columns)) continue;
+      KeySet moved;
+      for (size_t i = 0; i < targets.size(); ++i) {
+        const std::vector<Value>& before = targets[i].second.values;
+        const std::vector<Value>& after = (*changes)[i].values;
+        std::string old_text;
+        std::string new_text;
+        if (KeySet::TextOf(before, key->ref_columns, &old_text) &&
+            (!KeySet::TextOf(after, key->ref_columns, &new_text) || old_text != new_text)) {
+          moved.Add(before, key->ref_columns, &after);
+        }
+      }
+      SLATE_RETURN_IF_ERROR(Follow(key, key->on_update, /*deleted=*/false, std::move(moved)));
+    }
+    return Status::Ok();
+  }
+
+  Status Delete(TableInfo* table, const Targets& targets) {
+    TxnContext* txn = context_.txn != nullptr ? &context_.txn->context() : nullptr;
+    for (const auto& [rid, row] : targets) {
+      SLATE_RETURN_IF_ERROR(
+          ApplyToIndexes(table, row.values, rid, context_, /*inserting=*/false));
+      SLATE_RETURN_IF_ERROR(table->heap->DeleteTuple(rid, txn));
+      table->AdjustRowEstimate(-1);
+    }
+    for (const ForeignKeyInfo* key : References(table)) {
+      KeySet gone;
+      for (const auto& [rid, row] : targets) gone.Add(row.values, key->ref_columns);
+      SLATE_RETURN_IF_ERROR(Follow(key, key->on_delete, /*deleted=*/true, std::move(gone)));
+    }
+    return Status::Ok();
+  }
+
+  // Marks every row a table has now as one to look at.
+  Status Doubt(TableInfo* table, const ForeignKeyInfo* key) {
+    SeqScanExecutor scan(table, context_);
+    SLATE_RETURN_IF_ERROR(scan.Init());
+    for (;;) {
+      SLATE_ASSIGN_OR_RETURN(const auto row, scan.Next());
+      if (!row.has_value()) return Status::Ok();
+      doubtful_[key].Add(row->values, key->columns);
+    }
+  }
+
+  // Carries out what is queued, then looks for keys that refer to nothing.
+  Status Finish() {
+    while (!queue_.empty()) {
+      Work work = std::move(queue_.front());
+      queue_.pop_front();
+      SLATE_RETURN_IF_ERROR(CarryOut(&work));
+    }
+    for (auto& [key, keys] : doubtful_) {
+      for (auto it = keys.entries().begin(); it != keys.entries().end();) {
+        SLATE_ASSIGN_OR_RETURN(const bool found, Exists(key, it->second.key));
+        it = found ? keys.entries().erase(it) : std::next(it);
+      }
+      // One whose own row is gone as well does no harm.
+      Targets orphans;
+      SLATE_RETURN_IF_ERROR(FindReferring(key, keys, /*one=*/true, &orphans));
+      if (!orphans.empty()) return Violation(key, orphans.front().second.values);
+    }
+    return Status::Ok();
+  }
+
+ private:
+  struct Work {
+    const ForeignKeyInfo* key;
+    ForeignKeyAction action;
+    bool deleted;
+    KeySet keys;
+  };
+
+  Status Check(const TableInfo* table, const std::vector<Value>& row) const {
+    if (table->checks.empty()) return Status::Ok();
+    if (context_.checks == nullptr || !context_.checks->contains(table->oid)) {
+      return Status{StatusCode::kInternalError, "the CHECKs of '" + table->name + "' are missing"};
+    }
+    return MeetsChecks(table, context_.checks->at(table->oid), row);
+  }
+
+  std::vector<const ForeignKeyInfo*> References(const TableInfo* table) const {
+    return context_.catalog != nullptr ? context_.catalog->ReferencesTo(table->oid)
+                                       : std::vector<const ForeignKeyInfo*>{};
+  }
+
+  Status Follow(const ForeignKeyInfo* key, ForeignKeyAction action, bool deleted, KeySet keys) {
+    if (keys.entries().empty()) return Status::Ok();
+    if (action == ForeignKeyAction::kNoAction) {
+      // Another row may take the key over before the statement ends.
+      KeySet& doubtful = doubtful_[key];
+      std::vector<column_id_t> all(key->columns.size());
+      for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<column_id_t>(i);
+      for (const auto& [text, entry] : keys.entries()) doubtful.Add(entry.key, all);
+      return Status::Ok();
+    }
+    if (action == ForeignKeyAction::kRestrict) {
+      // Now, not from the queue: a CASCADE waiting there could take away the very
+      // row that stands in the way.
+      Targets rows;
+      SLATE_RETURN_IF_ERROR(FindReferring(key, keys, /*one=*/true, &rows));
+      return rows.empty() ? Status::Ok() : Violation(key, rows.front().second.values);
+    }
+    queue_.push_back(Work{key, action, deleted, std::move(keys)});
+    return Status::Ok();
+  }
+
+  Status CarryOut(Work* work) {
+    const ForeignKeyInfo* key = work->key;
+    TableInfo* table = context_.catalog->GetTable(key->table);
+    Targets rows;
+    SLATE_RETURN_IF_ERROR(FindReferring(key, work->keys, /*one=*/false, &rows));
+    if (rows.empty()) return Status::Ok();
+    if (work->action == ForeignKeyAction::kCascade && work->deleted) return Delete(table, rows);
+
+    std::deque<Change> changes;
+    for (const auto& [rid, row] : rows) {
+      Change& change = changes.emplace_back();
+      change.values = row.values;
+      const KeySet::Entry* entry = work->keys.Find(row.values, key->columns);
+      for (size_t i = 0; i < key->columns.size(); ++i) {
+        const Column& column = table->schema.column(key->columns[i]);
+        Value value = Value::Null(column.type);
+        if (work->action == ForeignKeyAction::kCascade) {
+          value = entry->replacement[i];
+        } else if (work->action == ForeignKeyAction::kSetDefault &&
+                   column.default_text.has_value()) {
+          SLATE_ASSIGN_OR_RETURN(value, ParseValue(*column.default_text, column.type,
+                                                   column.max_length));
+        }
+        change.values[key->columns[i]] = value;
+      }
+    }
+    return Update(table, rows, &changes, key->columns);
+  }
+
+  // The rows of the referring table that hold any of `keys`, or just one of them.
+  Status FindReferring(const ForeignKeyInfo* key, KeySet& keys, bool one, Targets* out) const {
+    if (keys.entries().empty()) return Status::Ok();
+    TableInfo* table = context_.catalog->GetTable(key->table);
+
+    const IndexInfo* usable = nullptr;
+    for (const IndexInfo* index : context_.catalog->GetTableIndexes(table->oid)) {
+      const size_t width = key->columns.size();
+      if (index->key_columns.size() >= width &&
+          std::is_permutation(key->columns.begin(), key->columns.end(),
+                              index->key_columns.begin(),
+                              index->key_columns.begin() + static_cast<ptrdiff_t>(width))) {
+        usable = index;
+      }
+    }
+    if (usable != nullptr) {
+      for (const auto& [text, entry] : keys.entries()) {
+        SLATE_RETURN_IF_ERROR(LookUp(table, usable, key->columns, entry.key, one, out));
+        if (one && !out->empty()) return Status::Ok();
+      }
+      return Status::Ok();
+    }
+    SeqScanExecutor scan(table, context_);
+    SLATE_RETURN_IF_ERROR(scan.Init());
+    for (;;) {
+      SLATE_ASSIGN_OR_RETURN(auto next, scan.NextWithRid());
+      if (!next.has_value()) return Status::Ok();
+      if (keys.Find(next->first.values, key->columns) == nullptr) continue;
+      out->emplace_back(next->second, std::move(next->first));
+      if (one) return Status::Ok();
+    }
+  }
+
+  Result<bool> Exists(const ForeignKeyInfo* key, const std::vector<Value>& values) const {
+    const IndexInfo* index = context_.catalog->FindUniqueIndex(key->ref_table, key->ref_columns);
+    if (index == nullptr) {
+      return Status{StatusCode::kInternalError, "foreign key '" + key->name + "' has no index"};
+    }
+    Targets found;
+    SLATE_RETURN_IF_ERROR(LookUp(context_.catalog->GetTable(key->ref_table), index,
+                                 key->ref_columns, values, /*one=*/true, &found));
+    return !found.empty();
+  }
+
+  // Rows whose `columns`, which the index starts with in some order, hold `values`.
+  Status LookUp(TableInfo* table, const IndexInfo* index, const std::vector<column_id_t>& columns,
+                const std::vector<Value>& values, bool one, Targets* out) const {
+    std::vector<BoundConstant> constants(columns.size());
+    LogicalIndexScan plan;
+    plan.table = table;
+    plan.index = const_cast<IndexInfo*>(index);
+    for (size_t i = 0; i < columns.size(); ++i) {
+      const auto at = std::find(columns.begin(), columns.end(), index->key_columns[i]);
+      constants[i].kind = BoundExprType::kConstant;
+      constants[i].value = values[static_cast<size_t>(at - columns.begin())];
+      constants[i].type = constants[i].value.type();
+      plan.key_values.push_back(&constants[i]);
+    }
+    IndexScanExecutor scan(&plan, context_);
+    SLATE_RETURN_IF_ERROR(scan.Init());
+    for (;;) {
+      SLATE_ASSIGN_OR_RETURN(std::optional<Row> row, scan.Next());
+      if (!row.has_value()) return Status::Ok();
+      out->emplace_back(scan.current_rid(), std::move(*row));
+      if (one) return Status::Ok();
+    }
+  }
+
+  Status Violation(const ForeignKeyInfo* key, const std::vector<Value>& row) const {
+    std::string values;
+    for (const column_id_t column : key->columns) {
+      if (!values.empty()) values += ", ";
+      values += row[column].ToString();
+    }
+    return Status{StatusCode::kConstraintViolation,
+                  "a row of '" + context_.catalog->GetTable(key->table)->name + "' refers to (" +
+                      values + ") in '" + context_.catalog->GetTable(key->ref_table)->name +
+                      "', which would not be there (foreign key '" + key->name + "')"};
+  }
+
+  const ExecutionContext& context_;
+  QueryResult* result_;
+  std::deque<Work> queue_;
+  std::map<const ForeignKeyInfo*, KeySet> doubtful_;   // keys that may refer to nothing
+};
+
 // Renames change the catalog only. A different set of columns means every stored
 // row changes shape, so the table is copied into a new one that takes its place;
 // the old storage is freed once the transaction commits, and until then rolling
 // back needs nothing but the old catalog rows.
+Status CopyTable(const LogicalAlterTable* alter, const ExecutionContext& context);
+
+// Do the rows already in the table meet the constraints it has just been given?
+Status CheckExistingRows(const LogicalAlterTable* alter, TableInfo* table,
+                         const ExecutionContext& context) {
+  if (!alter->new_checks.empty()) {
+    SeqScanExecutor scan(table, context);
+    SLATE_RETURN_IF_ERROR(scan.Init());
+    for (;;) {
+      SLATE_ASSIGN_OR_RETURN(const auto row, scan.Next());
+      if (!row.has_value()) break;
+      SLATE_RETURN_IF_ERROR(MeetsChecks(table, alter->new_checks, row->values));
+    }
+  }
+  QueryResult ignored;
+  RowWriter writer(context, &ignored);
+  for (size_t i = alter->old_foreign_keys; i < table->foreign_keys.size(); ++i) {
+    SLATE_RETURN_IF_ERROR(writer.Doubt(table, &table->foreign_keys[i]));
+  }
+  return writer.Finish();
+}
+
 Status AlterTable(const LogicalAlterTable* alter, const ExecutionContext& context) {
   Catalog* catalog = context.catalog;
   TableInfo* old_table = alter->table;
   // Before trying: a rename that fails halfway has to be undone as well.
   if (context.ddl != nullptr) ++context.ddl->renames;
-  if (alter->action == AlterAction::kRenameTable) {
-    return catalog->RenameTable(old_table->oid, alter->new_name, DdlTxn(context));
+  switch (alter->action) {
+    case AlterAction::kRenameTable:
+      SLATE_RETURN_IF_ERROR(
+          catalog->RenameTable(old_table->oid, alter->new_name, DdlTxn(context)));
+      break;
+    case AlterAction::kRenameColumn:
+      SLATE_RETURN_IF_ERROR(
+          catalog->RenameColumns(old_table->oid, alter->schema, DdlTxn(context)));
+      break;
+    case AlterAction::kAddConstraint:
+    case AlterAction::kDropConstraint: break;
+    case AlterAction::kAddColumn:
+    case AlterAction::kDropColumn: return CopyTable(alter, context);
   }
-  if (alter->action == AlterAction::kRenameColumn) {
-    return catalog->RenameColumns(old_table->oid, alter->schema, DdlTxn(context));
-  }
+  SLATE_RETURN_IF_ERROR(catalog->SetConstraints(old_table->oid, alter->checks,
+                                                alter->foreign_keys, DdlTxn(context)));
+  SLATE_RETURN_IF_ERROR(CheckExistingRows(alter, old_table, context));
+  return Binder::CheckViews(catalog);
+}
+
+Status CopyTable(const LogicalAlterTable* alter, const ExecutionContext& context) {
+  Catalog* catalog = context.catalog;
+  TableInfo* old_table = alter->table;
 
   std::vector<Column> columns(alter->schema.columns().begin(), alter->schema.columns().end());
   const bool adding = alter->action == AlterAction::kAddColumn;
   Value added;
   if (adding) {
     Column& column = columns.back();
-    SLATE_ASSIGN_OR_RETURN(column.default_text, DefaultText(alter->default_value, column.type));
+    SLATE_ASSIGN_OR_RETURN(column.default_text, DefaultText(alter->default_value, column));
     if (column.default_text.has_value()) {
       // Borrows from `columns`, which outlives the copying.
-      SLATE_ASSIGN_OR_RETURN(added, ParseValue(*column.default_text, column.type));
+      SLATE_ASSIGN_OR_RETURN(added,
+                             ParseValue(*column.default_text, column.type, column.max_length));
     }
   }
   SLATE_ASSIGN_OR_RETURN(const Schema schema, Schema::Create(columns));
@@ -1697,13 +2013,38 @@ Status AlterTable(const LogicalAlterTable* alter, const ExecutionContext& contex
       if (column > alter->dropped) --column;   // the dropped one itself is in no index
     }
   }
+  // Foreign keys name tables by number, and this one gets a new one: in its own
+  // that refer to itself, and in other tables'.
+  const auto follow = [&](std::vector<ForeignKeyInfo> keys) {
+    for (ForeignKeyInfo& key : keys) {
+      if (key.ref_table != old_table->oid) continue;
+      key.ref_table = table->oid;
+      if (adding) continue;
+      for (column_id_t& column : key.ref_columns) {
+        if (column > alter->dropped) --column;   // it is in an index, so not this one
+      }
+    }
+    return keys;
+  };
+  std::set<table_oid_t> referring;
+  for (const ForeignKeyInfo* key : catalog->ReferencesTo(old_table->oid)) {
+    if (key->table != old_table->oid) referring.insert(key->table);
+  }
+  for (const table_oid_t oid : referring) {
+    const TableInfo* other = catalog->GetTable(oid);
+    SLATE_RETURN_IF_ERROR(catalog->SetConstraints(oid, other->checks,
+                                                  follow(other->foreign_keys), DdlTxn(context)));
+  }
+  SLATE_RETURN_IF_ERROR(catalog->SetConstraints(table->oid, alter->checks,
+                                                follow(alter->foreign_keys), DdlTxn(context)));
   SLATE_RETURN_IF_ERROR(DropTable(name, context));
   SLATE_RETURN_IF_ERROR(catalog->RenameTable(table->oid, name, DdlTxn(context)));
   for (const IndexInfo& index : indexes) {
     SLATE_RETURN_IF_ERROR(BuildIndex(table, index.name, index.key_columns, index.is_unique,
                                      index.is_primary, context).status());
   }
-  return Status::Ok();
+  SLATE_RETURN_IF_ERROR(CheckExistingRows(alter, table, context));
+  return Binder::CheckViews(catalog);
 }
 
 // Walks the read plan beneath a DML operator, gathering (rid, row) pairs.
@@ -1767,6 +2108,7 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
   switch (op->kind) {
     case LogicalOpType::kInsert: {
       const auto* insert = static_cast<const LogicalInsert*>(op);
+      RowWriter writer(context, result);
 
       if (insert->from_select()) {
         // The source is MATERIALISED before any row is written.
@@ -1799,9 +2141,9 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
           for (size_t i = 0; i < insert->target_columns.size() && i < row.values.size(); ++i) {
             values[insert->target_columns[i]] = row.values[i];
           }
-          SLATE_RETURN_IF_ERROR(InsertRow(insert->table, &values, context, result));
+          SLATE_RETURN_IF_ERROR(writer.Insert(insert->table, &values));
         }
-        return Status::Ok();
+        return writer.Finish();
       }
 
       // Every row is computed before any is written, or a subquery on this table
@@ -1812,15 +2154,14 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
         SLATE_ASSIGN_OR_RETURN(rows.emplace_back(), EvaluateInsertRow(values, context, &storage));
       }
       for (std::vector<Value>& row : rows) {
-        SLATE_RETURN_IF_ERROR(InsertRow(insert->table, &row, context, result));
+        SLATE_RETURN_IF_ERROR(writer.Insert(insert->table, &row));
       }
-      return Status::Ok();
+      return writer.Finish();
     }
 
     case LogicalOpType::kUpdate: {
       const auto* update = static_cast<const LogicalUpdate*>(op);
       const Schema* schema = &update->table->schema;
-      TxnContext* txn = context.txn != nullptr ? &context.txn->context() : nullptr;
 
       // Collect the RIDs FIRST, then modify.
       //
@@ -1830,22 +2171,15 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
       std::vector<std::pair<RID, Row>> targets;
       SLATE_RETURN_IF_ERROR(CollectTargets(op->children[0].get(), context, &targets));
 
-      // Every new row is computed before any is written, and every old index
-      // entry removed before any new one is added. Row by row, `SET id = id + 1`
-      // on a unique column would collide with the neighbour not yet moved.
-      struct Change {
-        std::vector<Value> values;
-        std::deque<std::string> strings;   // stable addresses; see EvaluateInsertRow
-        std::optional<Tuple> tuple;
-      };
-      std::deque<Change> changes;
+      // Every new row is computed before any is written.
+      std::deque<RowWriter::Change> changes;
       for (const auto& [rid, row] : targets) {
         EvalContext eval;
         eval.schema = schema;
         eval.parameters = context.parameters;
         eval.row_values = row.values;
 
-        Change& change = changes.emplace_back();
+        RowWriter::Change& change = changes.emplace_back();
         change.values = row.values;
         eval.string_arena = &change.strings;
         eval.subqueries = context.subqueries;
@@ -1855,39 +2189,24 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
                                  ExpressionEvaluator::Evaluate(update->values[i], eval));
           change.values[update->columns[i]] = value;
         }
-        SLATE_RETURN_IF_ERROR(CoerceRow(*schema, &change.values));
-        SLATE_ASSIGN_OR_RETURN(change.tuple, Tuple::Build(*schema, change.values));
       }
-      for (const auto& [rid, row] : targets) {
-        SLATE_RETURN_IF_ERROR(ApplyToIndexes(update->table, row.values, rid, context,
-                                             /*inserting=*/false, &update->columns));
-      }
-      for (size_t i = 0; i < targets.size(); ++i) {
-        const RID rid = targets[i].first;
-        SLATE_RETURN_IF_ERROR(update->table->heap->UpdateTuple(rid, *changes[i].tuple, txn));
-        SLATE_RETURN_IF_ERROR(ApplyToIndexes(update->table, changes[i].values, rid, context,
-                                             /*inserting=*/true, &update->columns));
-        ++result->rows_affected;
-      }
-      return Status::Ok();
+      RowWriter writer(context, result);
+      SLATE_RETURN_IF_ERROR(writer.Update(update->table, targets, &changes, update->columns));
+      result->rows_affected += targets.size();
+      return writer.Finish();
     }
 
     case LogicalOpType::kDelete: {
       const auto* remove = static_cast<const LogicalDelete*>(op);
-      TxnContext* txn = context.txn != nullptr ? &context.txn->context() : nullptr;
 
       // Same reasoning as UPDATE: deleting while scanning invalidates the
       // iterator's position.
       std::vector<std::pair<RID, Row>> targets;
       SLATE_RETURN_IF_ERROR(CollectTargets(op->children[0].get(), context, &targets));
-      for (const auto& [rid, row] : targets) {
-        SLATE_RETURN_IF_ERROR(
-            ApplyToIndexes(remove->table, row.values, rid, context, /*inserting=*/false));
-        SLATE_RETURN_IF_ERROR(remove->table->heap->DeleteTuple(rid, txn));
-        ++result->rows_affected;
-        remove->table->AdjustRowEstimate(-1);
-      }
-      return Status::Ok();
+      RowWriter writer(context, result);
+      SLATE_RETURN_IF_ERROR(writer.Delete(remove->table, targets));
+      result->rows_affected += targets.size();
+      return writer.Finish();
     }
 
     case LogicalOpType::kCreateTable: {
@@ -1897,7 +2216,7 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
                                   create->schema.columns().end());
       for (size_t i = 0; i < columns.size(); ++i) {
         SLATE_ASSIGN_OR_RETURN(columns[i].default_text,
-                               DefaultText(create->defaults[i], columns[i].type));
+                               DefaultText(create->defaults[i], columns[i]));
       }
       SLATE_ASSIGN_OR_RETURN(const Schema schema, Schema::Create(std::move(columns)));
       SLATE_ASSIGN_OR_RETURN(TableInfo* table,
@@ -1909,7 +2228,29 @@ Status RunDml(const LogicalOp* op, const ExecutionContext& context, QueryResult*
         SLATE_RETURN_IF_ERROR(BuildIndex(table, key.index, key.columns, /*unique=*/true,
                                          key.primary, context).status());
       }
+      if (!create->checks.empty() || !create->foreign_keys.empty()) {
+        std::vector<ForeignKeyInfo> foreign_keys = create->foreign_keys;
+        for (ForeignKeyInfo& key : foreign_keys) {
+          if (key.ref_table == kInvalidTableOid) key.ref_table = table->oid;
+        }
+        SLATE_RETURN_IF_ERROR(context.catalog->SetConstraints(
+            table->oid, create->checks, std::move(foreign_keys), DdlTxn(context)));
+      }
       return Status::Ok();
+    }
+
+    case LogicalOpType::kCreateView: {
+      const auto* create = static_cast<const LogicalCreateView*>(op);
+      if (create->already_exists) return Status::Ok();
+      if (context.ddl != nullptr) ++context.ddl->renames;
+      return context.catalog->CreateView(create->view, create->definition, DdlTxn(context));
+    }
+
+    case LogicalOpType::kDropView: {
+      const std::string& name = static_cast<const LogicalDropView*>(op)->view;
+      if (name.empty()) return Status::Ok();
+      if (context.ddl != nullptr) ++context.ddl->renames;
+      return context.catalog->DropView(name, DdlTxn(context));
     }
 
     case LogicalOpType::kDropTable: {
@@ -2069,6 +2410,8 @@ Result<QueryResult> Execute(const LogicalOp* plan, const ExecutionContext& conte
     case LogicalOpType::kCreateIndex:
     case LogicalOpType::kDropIndex:
     case LogicalOpType::kAlterTable:
+    case LogicalOpType::kCreateView:
+    case LogicalOpType::kDropView:
     case LogicalOpType::kTransaction:
       SLATE_RETURN_IF_ERROR(RunDml(plan, context, &result));
       return result;
@@ -2111,6 +2454,7 @@ Result<QueryResult> ExecuteStatement(const BoundStatement& bound,
   SubqueryRunner runner(context);
   ExecutionContext outer = context;
   outer.subqueries = &runner;
+  outer.checks = &bound.checks;
   return Execute(bound.plan.get(), outer, bound.output_names);
 }
 

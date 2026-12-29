@@ -23,7 +23,11 @@
 namespace slate {
 
 inline constexpr std::string_view kMagic = "SLATE_DB_FMT";
-inline constexpr uint32_t kFormatVersion = 2;
+// 3 adds DECIMAL, constraints and views. Engine::Open turns a version 2 file into
+// a version 3 one; older builds then refuse it, since they would not enforce what
+// it declares.
+inline constexpr uint32_t kFormatVersion = 3;
+inline constexpr uint32_t kOldestReadableVersion = 2;
 
 enum class ChecksumAlgo : uint32_t { kNone = 0, kCrc32c = 1 };
 

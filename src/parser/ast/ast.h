@@ -17,6 +17,7 @@
 
 #include <slate/value.h>
 
+#include "../../common/foreign_key_action.h"
 #include "../token.h"
 
 #include <span>
@@ -32,6 +33,7 @@ enum class NodeType : uint8_t {
   // Statements
   kSelectStmt, kInsertStmt, kUpdateStmt, kDeleteStmt,
   kCreateTableStmt, kDropTableStmt, kCreateIndexStmt, kDropIndexStmt, kAlterTableStmt, kTransactionStmt, kExplainStmt,
+  kCreateViewStmt, kDropViewStmt,
   // Fragments
   kTableRef, kJoinRef, kSubqueryRef,
 };
@@ -124,11 +126,39 @@ struct CaseExpr : Expr {
 // The parser does not know which names are aggregates -- that is the binder's
 // business, and keeping the parser catalog-free is what makes it fuzzable. It
 // records a call and moves on.
+struct OrderByItem {
+  Expr* expr = nullptr;
+  bool descending = false;
+  bool nulls_first = true;
+};
+
+// The rows around the current one that a window function looks at.
+struct WindowFrame {
+  enum class Bound : uint8_t {
+    kUnboundedPreceding, kPreceding, kCurrentRow, kFollowing, kUnboundedFollowing,
+  };
+  // ROWS counts rows. RANGE, the default, takes rows that ORDER BY does not tell
+  // apart together.
+  bool rows = false;
+  Bound start = Bound::kUnboundedPreceding;
+  Bound end = Bound::kCurrentRow;
+  Expr* start_offset = nullptr;   // the n of `n PRECEDING` and `n FOLLOWING`
+  Expr* end_offset = nullptr;
+};
+
+// OVER (PARTITION BY ... ORDER BY ... ROWS ...)
+struct WindowSpec {
+  std::span<Expr*> partition_by;
+  std::span<OrderByItem> order_by;
+  WindowFrame frame;
+};
+
 struct FunctionCallExpr : Expr {
   std::string_view name;
   std::span<Expr*> arguments;
   bool star = false;        // COUNT(*)
   bool distinct = false;    // COUNT(DISTINCT x)
+  WindowSpec* over = nullptr;   // null for an ordinary call
 };
 
 struct SelectStmt;
@@ -197,12 +227,6 @@ struct SelectItem {
   std::string_view alias;
 };
 
-struct OrderByItem {
-  Expr* expr = nullptr;
-  bool descending = false;
-  bool nulls_first = true;
-};
-
 enum class SetOp : uint8_t { kNone, kUnion, kIntersect, kExcept };
 const char* SetOpName(SetOp op) noexcept;
 
@@ -263,15 +287,47 @@ struct ColumnDef {
   bool nullable = true;
   bool primary_key = false;
   bool unique = false;
+  std::string_view key_name;    // CONSTRAINT name PRIMARY KEY or UNIQUE; may be empty
   Expr* default_value = nullptr;
 };
 
+// A CHECK or a FOREIGN KEY, declared with a column or on its own.
+struct ConstraintDef {
+  std::string_view name;                     // empty when none was given
+  std::string_view check;                    // the condition's text, or empty
+  std::span<std::string_view> columns;       // the ones that refer; for a CHECK, the
+                                             // column it was declared with, if any
+  std::string_view ref_table;
+  std::span<std::string_view> ref_columns;   // empty means its PRIMARY KEY
+  ForeignKeyAction on_delete = ForeignKeyAction::kNoAction;
+  ForeignKeyAction on_update = ForeignKeyAction::kNoAction;
+};
+
 struct CreateTableStmt : Statement {
+  struct UniqueKey {
+    std::string_view name;
+    std::span<std::string_view> columns;
+  };
   std::string_view table;
   std::span<ColumnDef> columns;
   std::span<std::string_view> primary_key;   // table-level PRIMARY KEY (a, b)
-  std::span<std::span<std::string_view>> unique_keys;   // table-level UNIQUE (a, b)
+  std::string_view primary_key_name;
+  std::span<UniqueKey> unique_keys;          // table-level UNIQUE (a, b)
+  std::span<ConstraintDef> constraints;
   bool if_not_exists = false;
+};
+
+struct CreateViewStmt : Statement {
+  std::string_view view;
+  std::span<std::string_view> columns;       // empty to keep the query's own names
+  SelectStmt* query = nullptr;
+  std::string_view text;                     // the statement itself, which is what is stored
+  bool if_not_exists = false;
+};
+
+struct DropViewStmt : Statement {
+  std::string_view view;
+  bool if_exists = false;
 };
 
 struct DropTableStmt : Statement {
@@ -292,13 +348,16 @@ struct DropIndexStmt : Statement {
   bool if_exists = false;
 };
 
-enum class AlterAction : uint8_t { kAddColumn, kDropColumn, kRenameTable, kRenameColumn };
+enum class AlterAction : uint8_t {
+  kAddColumn, kDropColumn, kRenameTable, kRenameColumn, kAddConstraint, kDropConstraint,
+};
 
 struct AlterTableStmt : Statement {
   std::string_view table;
   AlterAction action = AlterAction::kAddColumn;
   ColumnDef column;             // ADD
-  std::string_view old_name;    // DROP and RENAME COLUMN
+  std::span<ConstraintDef> constraints;   // ADD CONSTRAINT's one, or the new column's own
+  std::string_view old_name;    // DROP COLUMN, DROP CONSTRAINT and RENAME COLUMN
   std::string_view new_name;    // RENAME
 };
 

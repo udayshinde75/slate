@@ -105,6 +105,19 @@ TEST_F(DiskManagerTest, DetectsUncleanShutdown) {
   EXPECT_GE(dm.value()->page_count(), 3u) << "the child's checkpoint must be durable";
 }
 
+// The engine readies its log at this point. If that fails, the next open must still
+// find the file as it was: closed properly.
+TEST_F(DiskManagerTest, AFailureBeforeUseLeavesTheFileAlone) {
+  ASSERT_TRUE(DiskManager::Open(db_).value()->Close().ok());
+  DiskManagerOptions options;
+  options.before_use = [](const DatabaseHeader& header) {
+    EXPECT_TRUE(header.clean_shutdown());
+    return Status::IoError("no log");
+  };
+  EXPECT_FALSE(DiskManager::Open(db_, options).ok());
+  EXPECT_TRUE(DiskManager::Open(db_).value()->opened_cleanly());
+}
+
 TEST_F(DiskManagerTest, RespectsCreateAndExistsFlags) {
   DiskManagerOptions no_create;
   no_create.create_if_missing = false;

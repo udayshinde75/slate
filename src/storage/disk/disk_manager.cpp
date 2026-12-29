@@ -144,10 +144,19 @@ Status DiskManager::LoadExisting() {
   header_ = std::move(best).value();
   opened_cleanly_ = header_.clean_shutdown();
 
+
   if (header_.page_count > capacity_pages_) {
     return Status::Corruption("header claims " + std::to_string(header_.page_count) +
                               " pages but the file holds only " +
                               std::to_string(capacity_pages_));
+  }
+
+  if (options_.before_use) {
+    const Status ready = options_.before_use(header_);
+    if (!ready.ok()) {
+      closed_ = true;   // the destructor must not write a header either
+      return ready;
+    }
   }
 
   // Reopening always means "not cleanly closed" until Close() runs again, so a

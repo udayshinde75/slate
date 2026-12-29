@@ -4,6 +4,7 @@
 add_library(slate_common STATIC
   common/status.cpp
   common/value.cpp
+  common/decimal.cpp
   common/stack_guard.cpp
   common/value_cast.cpp
   common/arena.cpp
@@ -120,7 +121,9 @@ add_library(slate::parser ALIAS slate_parser)
 # ---------------------------------------------------------------------------
 # slate_planner  (layer L6b)  -- binder: AST + catalog -> logical plan
 # ---------------------------------------------------------------------------
-add_library(slate_planner STATIC planner/binder.cpp planner/plan_printer.cpp
+add_library(slate_planner STATIC planner/binder.cpp planner/binder_constraints.cpp
+  planner/binder_window.cpp
+  planner/plan_printer.cpp
   planner/cost_model.cpp)
 target_link_libraries(slate_planner PUBLIC slate_parser slate_table PRIVATE slate_warnings)
 add_library(slate::planner ALIAS slate_planner)
@@ -131,6 +134,7 @@ add_library(slate::planner ALIAS slate_planner)
 add_library(slate_execution STATIC
   execution/expression_evaluator.cpp
   execution/scalar_function.cpp
+  execution/window_executor.cpp
   execution/executor.cpp)
 target_link_libraries(slate_execution PUBLIC slate_planner slate_concurrency PRIVATE slate_warnings)
 add_library(slate::execution ALIAS slate_execution)

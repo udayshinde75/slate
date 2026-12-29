@@ -18,7 +18,11 @@ namespace slate {
 // Converts `value` to `target`. A fraction going into an integer type is
 // rounded, as standard SQL assigns it. The result borrows from `value` when it
 // is a string.
-Result<Value> CastValue(const Value& value, TypeId target);
+//
+// `length` is what was declared with the type (Column::max_length). It matters
+// for DECIMAL(p, s), which rounds to s digits and refuses what p cannot hold;
+// without it a DECIMAL keeps every digit it came with.
+Result<Value> CastValue(const Value& value, TypeId target, uint32_t length = 0);
 
 // May a value of type `from` be stored in a column of type `to`? Strings are
 // accepted for DATE and TIMESTAMP, since that is how both are written.
@@ -27,7 +31,7 @@ bool IsAssignable(TypeId from, TypeId to) noexcept;
 // The value `text` spells out in type `target`, and the text that spells out
 // `value`: how the catalog keeps a column's DEFAULT. For strings both are the
 // string itself, which ParseValue's result borrows.
-Result<Value> ParseValue(std::string_view text, TypeId target);
+Result<Value> ParseValue(std::string_view text, TypeId target, uint32_t length = 0);
 std::string ValueText(const Value& value);
 
 // 'YYYY-MM-DD' to days since 1970-01-01, and 'YYYY-MM-DD[ HH:MM[:SS[.ffffff]]]'
@@ -51,9 +55,12 @@ struct IndexBound {
   Value value;
   bool inclusive = false;
 };
-Result<IndexBound> LowerIndexBound(const Value& value, bool inclusive, TypeId target);
-Result<IndexBound> UpperIndexBound(const Value& value, bool inclusive, TypeId target);
+Result<IndexBound> LowerIndexBound(const Value& value, bool inclusive, TypeId target,
+                                   uint32_t length = 0);
+Result<IndexBound> UpperIndexBound(const Value& value, bool inclusive, TypeId target,
+                                   uint32_t length = 0);
 // The value to look up, or nullopt when no stored value can equal it.
-Result<std::optional<Value>> EqualityIndexKey(const Value& value, TypeId target);
+Result<std::optional<Value>> EqualityIndexKey(const Value& value, TypeId target,
+                                              uint32_t length = 0);
 
 }  // namespace slate

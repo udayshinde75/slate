@@ -89,6 +89,9 @@ struct ExecutionContext {
   // transaction. Null means nobody will: a DROP then frees its pages at once.
   DdlChanges* ddl = nullptr;
 
+  // The CHECKs of every table the statement writes to. See BoundStatement.
+  const std::map<table_oid_t, std::vector<BoundCheck>>* checks = nullptr;
+
   // Runs the statement's subqueries, or null when it has none.
   SubquerySource* subqueries = nullptr;
   std::span<const Value> outer_values;     // see EvalContext

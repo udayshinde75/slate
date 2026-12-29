@@ -32,9 +32,16 @@ enum class TypeId : uint8_t {
   kVarchar,
   kText,
   kBlob,
+  kDecimal,    // up to 38 digits, exact
 };
 
 const char* TypeName(TypeId type) noexcept;
+// With what was declared in brackets: VARCHAR(20), DECIMAL(10,2). `length` is
+// Column::max_length; 0 leaves the brackets out.
+std::string TypeText(TypeId type, uint32_t length);
+
+__extension__ typedef __int128 Int128;
+__extension__ typedef unsigned __int128 UInt128;
 
 // Bytes this type occupies in a tuple's fixed-length region. 0 => variable.
 constexpr uint16_t FixedTypeSize(TypeId type) noexcept {
@@ -46,6 +53,7 @@ constexpr uint16_t FixedTypeSize(TypeId type) noexcept {
     case TypeId::kBigInt:    return 8;
     case TypeId::kDouble:    return 8;
     case TypeId::kTimestamp: return 8;
+    case TypeId::kDecimal:   return 16;
     default:                 return 0;
   }
 }
@@ -55,7 +63,11 @@ constexpr bool IsFloating(TypeId t) noexcept {
 }
 constexpr bool IsNumeric(TypeId t) noexcept {
   return t == TypeId::kInteger || t == TypeId::kBigInt || t == TypeId::kFloat ||
-         t == TypeId::kDouble;
+         t == TypeId::kDouble || t == TypeId::kDecimal;
+}
+// Whole numbers.
+constexpr bool IsIntegral(TypeId t) noexcept {
+  return t == TypeId::kInteger || t == TypeId::kBigInt;
 }
 
 class Value {
@@ -75,6 +87,20 @@ class Value {
   static Value Double(double d) noexcept  { Value v; v.type_ = TypeId::kDouble;   v.is_null_ = false; v.d_ = d; return v; }
   static Value Date(int32_t days) noexcept{ Value v; v.type_ = TypeId::kDate;     v.is_null_ = false; v.i32_ = days; return v; }
   static Value Timestamp(int64_t us) noexcept { Value v; v.type_ = TypeId::kTimestamp; v.is_null_ = false; v.i64_ = us; return v; }
+
+  // `unscaled` divided by ten to the power `scale`: Decimal(1999, 2) is 19.99.
+  // Below 10^38, with a scale of at most 38.
+  static Value Decimal(Int128 unscaled, uint8_t scale) noexcept {
+    Value v;
+    v.type_ = TypeId::kDecimal;
+    v.is_null_ = false;
+    v.scale_ = scale;
+    const auto bits = static_cast<UInt128>(unscaled);
+    v.decimal_ = {static_cast<uint64_t>(bits >> 64), static_cast<uint64_t>(bits)};
+    return v;
+  }
+  // From text such as "19.99".
+  static Result<Value> ParseDecimal(std::string_view text);
 
   // Borrowing. See the lifetime note at the top of this file.
   static Value Varchar(std::string_view s) noexcept { return MakeStr(TypeId::kVarchar, s); }
@@ -112,6 +138,10 @@ class Value {
   [[nodiscard]] float AsFloat() const noexcept { return f_; }
   [[nodiscard]] double AsDouble() const noexcept { return d_; }
   [[nodiscard]] std::string_view AsString() const noexcept { return {str_.data, str_.size}; }
+  [[nodiscard]] Int128 AsDecimal() const noexcept {
+    return static_cast<Int128>((static_cast<UInt128>(decimal_.high) << 64) | decimal_.low);
+  }
+  [[nodiscard]] int scale() const noexcept { return scale_; }   // of a DECIMAL
 
   [[nodiscard]] Result<int64_t> GetBigInt() const;
   [[nodiscard]] Result<double> GetDouble() const;
@@ -140,6 +170,13 @@ class Value {
 
   TypeId type_;
   bool is_null_;
+  uint8_t scale_ = 0;
+  // Two halves: an __int128 wants 16-byte alignment, which would make every
+  // Value 32 bytes.
+  struct DecimalBits {
+    uint64_t high;
+    uint64_t low;
+  };
   // Named, not anonymous. An anonymous struct inside an anonymous union is a
   // compiler extension, which clang rejects under -Wpedantic -- and the `ci`
   // preset turns that into an error. Naming the type costs nothing.
@@ -155,6 +192,7 @@ class Value {
     float f_;
     double d_;
     StringRef str_;
+    DecimalBits decimal_;
   };
 };
 

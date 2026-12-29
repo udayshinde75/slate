@@ -15,11 +15,12 @@ cmake --preset release && cmake --build build/release -j
 
 ```sql
 CREATE TABLE customers (id INTEGER PRIMARY KEY, name VARCHAR(40) NOT NULL, joined DATE);
-CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER NOT NULL, total DOUBLE);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER NOT NULL REFERENCES customers,
+                     total DECIMAL(10, 2) CHECK (total >= 0));
 CREATE INDEX orders_customer ON orders (customer);
 
 INSERT INTO customers VALUES (1, 'Ada', '2026-01-15'), (2, 'Grace', '2026-03-02'), (3, 'Edgar', NULL);
-INSERT INTO orders VALUES (10, 1, 99.5), (11, 1, 20), (12, 2, 45.25);
+INSERT INTO orders VALUES (10, 1, 99.50), (11, 1, 20), (12, 2, 45.25);
 
 SELECT c.name, COUNT(o.id) AS orders, COALESCE(SUM(o.total), 0) AS spent
 FROM customers c LEFT JOIN orders o ON o.customer = c.id
@@ -27,13 +28,13 @@ GROUP BY c.name ORDER BY spent DESC;
 ```
 
 ```
-+-------+--------+-------+
-| name  | orders | spent |
-+-------+--------+-------+
-| Ada   | 2      | 119.5 |
-| Grace | 1      | 45.25 |
-| Edgar | 0      | 0     |
-+-------+--------+-------+
++-------+--------+--------+
+| name  | orders | spent  |
++-------+--------+--------+
+| Ada   | 2      | 119.50 |
+| Grace | 1      | 45.25  |
+| Edgar | 0      | 0      |
++-------+--------+--------+
 ```
 
 `.help` lists the shell's own commands. From C++:
@@ -89,7 +90,7 @@ Presets: `debug` (assertions and expensive invariants), `relwithdebinfo` (profil
 | Transactions | `src/concurrency/` | Table-level two-phase locking with deadlock detection; rollback writes the same log records recovery does |
 | Recovery | `src/recovery/recovery_manager.h` | ARIES: analysis, redo, undo, run on every unclean open |
 | SQL | `src/parser/`, `src/planner/` | Pratt parser, binder, cost-based choice of index and join method |
-| Executor | `src/execution/executor.cpp` | One row at a time; hash and nested-loop joins, correlated subqueries, set operations |
+| Executor | `src/execution/executor.cpp` | One row at a time; hash and nested-loop joins, correlated subqueries, set operations, constraints; window functions are in `window_executor.cpp` |
 | Public API | `src/api/database.h` | `Database` and `Connection` |
 | Shell | `tools/slate-cli` | Interactive SQL |
 

@@ -130,8 +130,7 @@ void PrintBound(const BoundExpr* expr, std::string* out) {
       }
       if (function->function == ScalarFunction::kCast) {
         *out += ' ';
-        *out += TypeName(function->type);
-        if (function->length > 0) *out += "(" + std::to_string(function->length) + ")";
+        *out += TypeText(function->type, function->length);
       }
       *out += ')';
       break;
@@ -267,6 +266,40 @@ std::string ToSExpression(const LogicalOp* op) {
       }
       break;
     }
+    case LogicalOpType::kWindow: {
+      const auto* window = static_cast<const LogicalWindow*>(op);
+      out += "(window";
+      for (const LogicalWindow::Function& function : window->functions) {
+        out += " (";
+        out += function.kind == WindowFunction::kAggregate
+                   ? AggregateKindName(function.aggregate.kind)
+                   : WindowFunctionName(function.kind);
+        for (const BoundExpr* argument : function.arguments) {
+          out += ' ';
+          PrintBound(argument, &out);
+        }
+        const LogicalWindow::Window& over = window->windows[function.window];
+        if (!over.partition_by.empty()) {
+          out += " (partition";
+          for (const BoundExpr* key : over.partition_by) {
+            out += ' ';
+            PrintBound(key, &out);
+          }
+          out += ')';
+        }
+        if (!over.order_by.empty()) {
+          out += " (order";
+          for (const LogicalSort::SortKey& key : over.order_by) {
+            out += ' ';
+            PrintBound(key.expr, &out);
+            if (key.descending) out += " desc";
+          }
+          out += ')';
+        }
+        out += ')';
+      }
+      break;
+    }
     case LogicalOpType::kLimit: {
       const auto* limit = static_cast<const LogicalLimit*>(op);
       out += "(limit ";
@@ -365,12 +398,20 @@ std::string ToSExpression(const LogicalOp* op) {
         out += " (";
         out += column.name;
         out += ' ';
-        out += TypeName(column.type);
+        out += TypeText(column.type, column.max_length);
         if (!column.nullable) out += " not-null";
         out += ')';
       }
       break;
     }
+    case LogicalOpType::kCreateView:
+      out += "(create-view ";
+      out += static_cast<const LogicalCreateView*>(op)->view;
+      break;
+    case LogicalOpType::kDropView:
+      out += "(drop-view ";
+      out += static_cast<const LogicalDropView*>(op)->view;
+      break;
     case LogicalOpType::kDropTable:
       out += "(drop-table ";
       out += static_cast<const LogicalDropTable*>(op)->table;

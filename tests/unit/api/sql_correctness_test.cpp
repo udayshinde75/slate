@@ -3,10 +3,9 @@
 // Nothing here checks that a feature exists. It checks that what Slate accepts,
 // it does: a stored value reads back as itself, an index changes no answer, a
 // declared constraint holds, and what cannot be done is an error.
-#include "api/database.h"
+#include "sql_fixture.h"
 
 #include <gtest/gtest.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -20,64 +19,7 @@
 namespace slate {
 namespace {
 
-namespace fs = std::filesystem;
-
-class SqlCorrectnessTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    dir_ = fs::temp_directory_path() /
-           ("slate_sql_" + std::to_string(::getpid()) + "_" +
-            std::to_string(reinterpret_cast<uintptr_t>(this)));
-    fs::create_directories(dir_);
-    Open();
-  }
-  void TearDown() override {
-    Shut();
-    std::error_code ec;
-    fs::remove_all(dir_, ec);
-  }
-  void Open() {
-    DatabaseOptions options;
-    options.synchronous = false;
-    auto database = Database::Open(dir_ / "s.slate", options);
-    ASSERT_TRUE(database.ok()) << database.status().ToString();
-    database_ = std::move(database).value();
-    connection_ = database_->Connect().value();
-  }
-  void Shut() {
-    connection_.reset();
-    database_.reset();
-  }
-
-  void Ok(const std::string& sql) {
-    auto result = connection_->Execute(sql);
-    ASSERT_TRUE(result.ok()) << sql.substr(0, 120) << ": " << result.status().ToString();
-  }
-  // Rows as "a|b;c|d", or the error in angle brackets.
-  std::string Run(const std::string& sql, const std::vector<Value>& parameters = {}) {
-    auto result = connection_->Execute(sql, parameters);
-    if (!result.ok()) return "<" + result.status().ToString() + ">";
-    std::string out;
-    for (const Row& row : result.value().rows) {
-      if (!out.empty()) out += ';';
-      for (size_t i = 0; i < row.values.size(); ++i) {
-        if (i > 0) out += '|';
-        out += row.values[i].IsNull() ? "NULL" : row.values[i].ToString();
-      }
-    }
-    return out;
-  }
-  // Expects an error whose text contains `part`.
-  void Fails(const std::string& sql, const std::string& part) {
-    const std::string got = Run(sql);
-    EXPECT_TRUE(got.starts_with("<")) << sql << " succeeded with: " << got;
-    EXPECT_NE(got.find(part), std::string::npos) << sql << ": " << got;
-  }
-
-  fs::path dir_;
-  std::unique_ptr<Database> database_;
-  std::unique_ptr<Connection> connection_;
-};
+class SqlCorrectnessTest : public SqlTest {};
 
 // --- numbers ---------------------------------------------------------------
 
@@ -113,6 +55,138 @@ TEST_F(SqlCorrectnessTest, LargeIntegersCompareAndSumExactly) {
   EXPECT_EQ(Run("SELECT COUNT(*) FROM n WHERE x > 9007199254740992.0"), "1");
   Ok("INSERT INTO n VALUES (9223372036854775807)");
   Fails("SELECT SUM(x) FROM n", "out of range");
+}
+
+TEST_F(SqlCorrectnessTest, NumbersTooLargeToReadAreErrors) {
+  Fails("SELECT 1e999", "too large");
+  Fails("SELECT -1e999", "too large");
+  EXPECT_EQ(Run("SELECT 1e-999"), "0");
+  EXPECT_EQ(Run("SELECT 1e10"), "1e+10");
+  Fails("CREATE TABLE t (a VARCHAR(99999999999999999999))", "2147483647");
+  Fails("CREATE TABLE t (a VARCHAR(1.5))", "whole number");
+  Fails("SELECT CAST(1 AS DECIMAL(99999999999999999999, 2))", "2147483647");
+}
+
+TEST_F(SqlCorrectnessTest, DecimalsAreStoredExactlyOrRefused) {
+  Ok("CREATE TABLE m (id INTEGER, p DECIMAL(5, 2) DEFAULT 1.005, n NUMERIC(38), t DEC(38, 38))");
+  Ok("INSERT INTO m VALUES (1, 19.99, 99999999999999999999999999999999999999, "
+     "-0.99999999999999999999999999999999999999)");
+  Ok("INSERT INTO m (id) VALUES (2)");
+  Ok("INSERT INTO m (id, p) VALUES (3, 2.345), (4, -2.345), (5, 7), (6, 0.1e0), (7, NULL)");
+  Shut();
+  Open();
+  EXPECT_EQ(Run("SELECT p FROM m ORDER BY id"), "19.99;1.01;2.35;-2.35;7.00;0.10;NULL");
+  EXPECT_EQ(Run("SELECT n, t FROM m WHERE id = 1"),
+            "99999999999999999999999999999999999999|-0.99999999999999999999999999999999999999");
+  Fails("INSERT INTO m (p) VALUES (1000)", "out of range for DECIMAL(5,2)");
+  Fails("INSERT INTO m (p) VALUES (999.995)", "out of range for DECIMAL(5,2)");
+  Fails("UPDATE m SET p = p * 100", "out of range");
+  Fails("INSERT INTO m (p) VALUES ('1.5')", "cannot store");
+  EXPECT_EQ(Run("SELECT SUM(p) FROM m"), "28.10");   // and nothing above was half-done
+  Ok("UPDATE m SET p = p * 1.1 WHERE id = 1");
+  EXPECT_EQ(Run("SELECT p FROM m WHERE id = 1"), "21.99");
+  EXPECT_EQ(Run("SELECT ? + p FROM m WHERE id = 5", {Value::ParseDecimal("0.1").value()}), "7.10");
+
+  Fails("CREATE TABLE z (a DECIMAL)", "DECIMAL(12, 2)");
+  Fails("CREATE TABLE z (a DECIMAL(39, 2))", "1 to 38");
+  Fails("CREATE TABLE z (a DECIMAL(0, 0))", "1 to 38");
+  Fails("CREATE TABLE z (a DECIMAL(5, 6))", "from 0 to p");
+  Ok("ALTER TABLE m ADD COLUMN q DECIMAL(4, 1) DEFAULT 2.25");
+  EXPECT_EQ(Run("SELECT DISTINCT q FROM m"), "2.3");
+}
+
+TEST_F(SqlCorrectnessTest, DecimalArithmeticIsExact) {
+  EXPECT_EQ(Run("SELECT 0.1 + 0.2, 0.1 + 0.2 = 0.3, 1.10 - 1.1, 1.5 * 2.25, -0.5"),
+            "0.3|true|0.00|3.375|-0.5");
+  EXPECT_EQ(Run("SELECT 10.00 / 4, 1 / 3.0, 2.0 / 3, 7.5 % 2, -7.5 % 2"),
+            "2.50|0.33333333333333333|0.66666666666666667|1.5|-1.5");
+  EXPECT_EQ(Run("SELECT 1.5 + 1, 1.5 + 1e0, 5 / 2, CASE WHEN 1 = 2 THEN 1.5 ELSE 5 END / 2"),
+            "2.5|2.5|2|2.5");
+  Fails("SELECT 1 / 0.0", "division by zero");
+  Fails("SELECT 1 % 0.00", "modulo by zero");
+  Fails("SELECT 99999999999999999999999999999999999999 + 1", "38 digits");
+  Fails("SELECT 9999999999999999999999.0 * 9999999999999999999999.0", "38 digits");
+  // Digits after the point make room; digits before it do not go missing.
+  EXPECT_EQ(Run("SELECT 99999999999999999999.999999999999999999 + 0.1"),
+            "100000000000000000000.10000000000000000");
+  EXPECT_EQ(Run("SELECT -9223372036854775808, 9223372036854775808"),
+            "-9223372036854775808|9223372036854775808");
+}
+
+TEST_F(SqlCorrectnessTest, DecimalFunctionsAndCasts) {
+  EXPECT_EQ(Run("SELECT ROUND(2.345, 2), ROUND(-2.5), ROUND(1250.5, -2), ROUND(1.5, -40), "
+                "ROUND(1.5, 3)"),
+            "2.35|-3|1300|0|1.5");
+  EXPECT_EQ(Run("SELECT ABS(-1.50), FLOOR(-1.5), CEIL(-1.5), FLOOR(1.5), CEIL(1.5), CEIL(2.00)"),
+            "1.50|-2|-1|1|2|2");
+  EXPECT_EQ(Run("SELECT CAST('12.345' AS DECIMAL(6, 2)), CAST(' -7 ' AS DECIMAL), "
+                "CAST(0.1e0 AS DECIMAL), CAST(TRUE AS DECIMAL(3, 1)), CAST(5 AS DECIMAL(3, 2))"),
+            "12.35|-7|0.1|1.0|5.00");
+  EXPECT_EQ(Run("SELECT CAST(2.5 AS INTEGER), CAST(-2.5 AS BIGINT), CAST(1.10 AS VARCHAR), "
+                "CAST(0.1 AS DOUBLE), CAST(1.25 AS VARCHAR(3))"),
+            "3|-3|1.10|0.1|1.2");
+  Fails("SELECT CAST('1.2.3' AS DECIMAL(5, 2))", "not a valid DECIMAL");
+  Fails("SELECT CAST('' AS DECIMAL)", "not a valid DECIMAL");
+  Fails("SELECT CAST(1e40 AS DECIMAL)", "out of range");
+  Fails("SELECT CAST(3000000000.5 AS INTEGER)", "out of range");
+  Fails("SELECT CAST(9223372036854775807.5 AS BIGINT)", "out of range");
+  EXPECT_EQ(Run("SELECT 1.50 UNION SELECT 1.5"), "1.50");
+  EXPECT_EQ(Run("SELECT COALESCE(NULL, 1.5), NULLIF(1.50, 1.5)"), "1.5|NULL");
+}
+
+TEST_F(SqlCorrectnessTest, DecimalAggregates) {
+  Ok("CREATE TABLE a (g INTEGER, p DECIMAL(10, 2))");
+  EXPECT_EQ(Run("SELECT SUM(p), AVG(p), MIN(p) FROM a"), "NULL|NULL|NULL");
+  Ok("INSERT INTO a VALUES (1, 0.10), (1, 0.20), (2, 1.00), (2, 2.00), (2, 2.00), (3, NULL)");
+  EXPECT_EQ(Run("SELECT g, SUM(p), AVG(p), MIN(p), MAX(p), COUNT(p) FROM a GROUP BY g ORDER BY g"),
+            "1|0.30|0.15|0.10|0.20|2;2|5.00|1.66666666666666667|1.00|2.00|3;"
+            "3|NULL|NULL|NULL|NULL|0");
+  EXPECT_EQ(Run("SELECT SUM(DISTINCT p), COUNT(DISTINCT p) FROM a"), "3.30|4");
+  EXPECT_EQ(Run("SELECT SUM(CASE WHEN g = 1 THEN p ELSE 1 END) FROM a WHERE g < 3"), "3.30");
+}
+
+// The same answers with an index as without, whatever type the other side has.
+TEST_F(SqlCorrectnessTest, DecimalIndexesAgreeWithScans) {
+  Ok("CREATE TABLE s (id INTEGER PRIMARY KEY, p DECIMAL(6, 2), k INTEGER, b BIGINT, d DOUBLE)");
+  std::string rows;
+  for (int i = 0; i < 600; ++i) {
+    const std::string cents = std::to_string(i % 7 * 125);
+    const std::string number = std::to_string(i % 60 - 30) + "." + cents.substr(0, 2);
+    rows += (i > 0 ? ", (" : "(") + std::to_string(i) + ", " + (i % 50 == 0 ? "NULL" : number) +
+            ", " + std::to_string(i % 40 - 20) + ", " + std::to_string(i) + ", " + number + ")";
+  }
+  Ok("INSERT INTO s VALUES " + rows);
+  std::vector<std::string> conditions;
+  for (const std::string column : {"p", "k", "b", "d"}) {
+    for (const std::string op : {"=", "<", "<=", ">", ">="}) {
+      for (const std::string value :
+           {"5", "5.00", "5.12", "5.125", "-3.251", "-3.25", "5.0e0", "0.1e0", "9999.99", "10000",
+            "-10000.001", "99999999999999999999", "9223372036854775807.0", "1e300", "NULL"}) {
+        conditions.push_back(column + " " + op + " " + value);
+      }
+    }
+  }
+  std::vector<std::string> without;
+  for (const std::string& condition : conditions) {
+    without.push_back(Run("SELECT id FROM s WHERE " + condition + " ORDER BY id"));
+  }
+  Ok("CREATE INDEX sp ON s (p, id)");
+  Ok("CREATE INDEX sk ON s (k, id)");
+  Ok("CREATE INDEX sb ON s (b)");
+  Ok("CREATE INDEX sd ON s (d, id)");
+  for (size_t i = 0; i < conditions.size(); ++i) {
+    EXPECT_EQ(Run("SELECT id FROM s WHERE " + conditions[i] + " ORDER BY id"), without[i])
+        << conditions[i];
+  }
+  EXPECT_NE(connection_->Explain("SELECT id FROM s WHERE p = 5.12").value().find("index"),
+            std::string::npos);
+  EXPECT_EQ(Run("SELECT p FROM s WHERE p < 0 ORDER BY p LIMIT 2"),
+            Run("SELECT p FROM s WHERE p + 0 < 0 ORDER BY p + 0 LIMIT 2"));
+  EXPECT_EQ(Run("SELECT COUNT(*) FROM s x JOIN s y ON x.p = y.d"),
+            Run("SELECT COUNT(*) FROM s x JOIN s y ON x.p <= y.d AND x.p >= y.d"));
+  Ok("CREATE TABLE u (p DECIMAL(5, 2) UNIQUE)");
+  Ok("INSERT INTO u VALUES (1.5)");
+  Fails("INSERT INTO u VALUES (1.499)", "u");
 }
 
 TEST_F(SqlCorrectnessTest, SmallFractionsStayDistinct) {
@@ -452,11 +526,11 @@ TEST_F(SqlCorrectnessTest, FunctionsWorkEverywhereAnExpressionDoes) {
   Fails("SELECT SUM(COUNT(*)) FROM p", "nested");
 }
 
-TEST_F(SqlCorrectnessTest, OtherNamesForTypesAndNoSilentDecimal) {
+TEST_F(SqlCorrectnessTest, OtherNamesForTypes) {
   Ok("CREATE TABLE y (a SMALLINT, b REAL, c BOOL, d CHAR(2))");
   Ok("INSERT INTO y VALUES (1, 1.5, TRUE, 'ab')");
   EXPECT_EQ(Run("SELECT * FROM y"), "1|1.5|true|ab");
-  Fails("CREATE TABLE z (a DECIMAL(10, 2))", "no such type");
+  Fails("CREATE TABLE z (a MONEY)", "no such type");
 }
 
 // --- joins and nested queries ----------------------------------------------

@@ -1,5 +1,6 @@
 #include "expression_evaluator.h"
 
+#include "../common/decimal.h"
 #include "../common/macros.h"
 #include "../common/stack_guard.h"
 #include "../common/utf8.h"
@@ -34,12 +35,22 @@ bool AsDouble(const Value& value, double* out) {
     case TypeId::kBigInt:  *out = static_cast<double>(value.AsBigInt()); return true;
     case TypeId::kFloat:   *out = static_cast<double>(value.AsFloat()); return true;
     case TypeId::kDouble:  *out = value.AsDouble(); return true;
+    case TypeId::kDecimal: *out = DecimalToDouble(value); return true;
     default: return false;
   }
 }
 
-bool IsIntegral(const Value& value) {
-  return value.type() == TypeId::kInteger || value.type() == TypeId::kBigInt;
+Result<Value> DecimalArithmetic(BinaryOp op, const Value& left, const Value& right) {
+  SLATE_ASSIGN_OR_RETURN(const Value a, CastValue(left, TypeId::kDecimal));
+  SLATE_ASSIGN_OR_RETURN(const Value b, CastValue(right, TypeId::kDecimal));
+  switch (op) {
+    case BinaryOp::kAdd:      return DecimalAdd(a, b);
+    case BinaryOp::kSubtract: return DecimalSubtract(a, b);
+    case BinaryOp::kMultiply: return DecimalMultiply(a, b);
+    case BinaryOp::kDivide:   return DecimalDivide(a, b);
+    case BinaryOp::kModulo:   return DecimalModulo(a, b);
+    default: return Status{StatusCode::kInternalError, "unhandled binary operator"};
+  }
 }
 
 // In integers throughout. Going through double would lose every digit past 2^53,
@@ -74,7 +85,7 @@ Result<Value> IntegerArithmetic(BinaryOp op, const Value& left, const Value& rig
 // DATE plus or minus days, and the days between two dates.
 Result<Value> DateArithmetic(BinaryOp op, const Value& left, const Value& right) {
   const bool dates = left.type() == TypeId::kDate && right.type() == TypeId::kDate;
-  const bool days = IsIntegral(left.type() == TypeId::kDate ? right : left);
+  const bool days = IsIntegral(left.type() == TypeId::kDate ? right.type() : left.type());
   if (dates ? op != BinaryOp::kSubtract
             : !days || !(op == BinaryOp::kAdd ||
                          (op == BinaryOp::kSubtract && left.type() == TypeId::kDate))) {
@@ -351,8 +362,15 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
           if (left.type() == TypeId::kDate || right.type() == TypeId::kDate) {
             return DateArithmetic(binary->op, left, right);
           }
-          if (IsIntegral(left) && IsIntegral(right)) {
-            return IntegerArithmetic(binary->op, left, right, expr->type);
+          // The values' types, and the expression's too: CASE ... THEN 1.5 ELSE 5
+          // is a DECIMAL even where it yields the 5. A parameter's type is known
+          // only now.
+          if (IsNumeric(left.type()) && IsNumeric(right.type()) && !IsFloating(left.type()) &&
+              !IsFloating(right.type()) && !IsFloating(expr->type)) {
+            return IsIntegral(left.type()) && IsIntegral(right.type()) &&
+                           expr->type != TypeId::kDecimal
+                       ? IntegerArithmetic(binary->op, left, right, expr->type)
+                       : DecimalArithmetic(binary->op, left, right);
           }
           double a = 0;
           double b = 0;
@@ -389,7 +407,8 @@ Result<Value> ExpressionEvaluator::Evaluate(const BoundExpr* expr, const EvalCon
       SLATE_ASSIGN_OR_RETURN(const Value operand, Evaluate(unary->operand, context));
       if (unary->op == UnaryOp::kNot) return FromTrilean(TrileanNot(ToTrilean(operand)));
       if (operand.IsNull()) return Value::Null(expr->type);
-      if (IsIntegral(operand)) {
+      if (operand.type() == TypeId::kDecimal) return DecimalNegate(operand);
+      if (IsIntegral(operand.type())) {
         return IntegerArithmetic(BinaryOp::kSubtract, Value::Integer(0), operand, expr->type);
       }
       double value = 0;
