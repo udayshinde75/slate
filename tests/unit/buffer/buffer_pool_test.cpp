@@ -5,8 +5,10 @@
 #include "storage/page/page_layout.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <random>
 #include <set>
 #include <thread>
@@ -521,6 +523,146 @@ TEST_F(UnpinnedReadTest, ConcurrentWritersAndEvictionsNeverShowATornPage) {
   EXPECT_EQ(wrong, 0);
   EXPECT_GT(unpinned, 0);
   EXPECT_EQ(pool_->pinned_count(), 0u);
+}
+
+// While a changed page is written out, the pool's lock is let go. These hold a
+// thread exactly there and let others in.
+class WhileWritingTest : public BufferPoolTest {
+ protected:
+  // Writing a page asks for its log first, which is where a thread can be held.
+  class HoldingLog final : public LogFlushInterface {
+   public:
+    lsn_t GetFlushedLsn() const override { return 1000; }
+    Status EnsureFlushed(lsn_t lsn) override {
+      std::unique_lock lock(latch_);
+      if (lsn != hold_) return Status::Ok();
+      held_ = true;
+      changed_.notify_all();
+      changed_.wait(lock, [&] { return hold_ != lsn; });
+      return Status::Ok();
+    }
+    void Hold(lsn_t lsn) {
+      std::lock_guard lock(latch_);
+      hold_ = lsn;
+      held_ = false;
+    }
+    void WaitUntilHeld() {
+      std::unique_lock lock(latch_);
+      ASSERT_TRUE(changed_.wait_for(lock, std::chrono::seconds(20), [&] { return held_; }));
+    }
+    void LetGo() {
+      std::lock_guard lock(latch_);
+      hold_ = kInvalidLsn;
+      changed_.notify_all();
+    }
+
+   private:
+    std::mutex latch_;
+    std::condition_variable changed_;
+    lsn_t hold_ = kInvalidLsn;
+    bool held_ = false;
+  };
+  static constexpr lsn_t kHeld = 77;
+
+  // Three pages on disk and room for two. `old_` is in memory, changed, and next
+  // to go; `other_` is in memory; `wanted_` is not.
+  void SetUp() override {
+    BufferPoolTest::SetUp();
+    MakePool(2);
+    pool_->set_log(&log_);
+    for (page_id_t* id : {&old_, &other_, &wanted_}) {
+      *id = pool_->NewPage().value().page_id();
+      Stamp(*id, 1);
+    }
+    ASSERT_TRUE(pool_->FlushAll().ok());
+    Stamp(old_, 2);
+    {
+      auto guard = pool_->FetchPageWrite(old_).value();
+      PageHeader header = PageHeader::Decode(guard.data());
+      header.lsn = kHeld;
+      header.Encode(guard.mutable_data());
+    }
+    ASSERT_TRUE(Reads(other_, 1));
+    ASSERT_TRUE(Reads(other_, 1));
+    log_.Hold(kHeld);
+  }
+  void TearDown() override {
+    log_.LetGo();
+    BufferPoolTest::TearDown();
+  }
+
+  HoldingLog log_;
+  page_id_t old_ = 0, other_ = 0, wanted_ = 0;
+};
+
+TEST_F(WhileWritingTest, APageSomeoneElseBringsInIsNotBroughtInTwice) {
+  bool first_saw_it = false;
+  std::thread first([&] { first_saw_it = Reads(wanted_, 9); });
+  log_.WaitUntilHeld();
+  Stamp(wanted_, 9);
+  log_.LetGo();
+  first.join();
+  EXPECT_TRUE(first_saw_it) << "it read the page from disk, from before the change";
+  EXPECT_TRUE(Reads(wanted_, 9));
+  for (const page_id_t id : {old_, other_, old_, other_}) (void)Reads(id, 0);
+  EXPECT_TRUE(Reads(wanted_, 9)) << "the change is lost";
+  EXPECT_TRUE(Reads(old_, 2));
+  EXPECT_EQ(pool_->pinned_count(), 0u);
+}
+
+TEST_F(WhileWritingTest, APageIsDeletedOnlyOnceItIsWritten) {
+  bool kept = false;
+  std::atomic<bool> has_it{false}, look{false};
+  std::thread first([&] {
+    auto guard = pool_->FetchPageRead(wanted_);
+    has_it = true;
+    while (!look) std::this_thread::yield();
+    kept = guard.ok() && guard.value().data()[kPageSize - 1] == std::byte{1} &&
+           guard.value().page_id() == wanted_;
+  });
+  log_.WaitUntilHeld();
+  std::thread second([&] { EXPECT_TRUE(pool_->DeletePage(old_).ok()); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  log_.LetGo();
+  second.join();
+  while (!has_it) std::this_thread::yield();
+  // Were the memory of the deleted page given out twice, this would take it.
+  Stamp(other_, 5);
+  const page_id_t fresh = pool_->NewPage().value().page_id();
+  Stamp(fresh, 6);
+  look = true;
+  first.join();
+  EXPECT_TRUE(kept) << "another page was read into the same memory";
+  EXPECT_TRUE(Reads(other_, 5));
+  EXPECT_TRUE(Reads(fresh, 6));
+  EXPECT_EQ(pool_->pinned_count(), 0u);
+}
+
+TEST_F(WhileWritingTest, APageBeingFlushedIsNotEvicted) {
+  std::thread first([&] { EXPECT_TRUE(pool_->FlushPage(old_).ok()); });
+  log_.WaitUntilHeld();
+  EXPECT_TRUE(Reads(wanted_, 1));
+  log_.LetGo();
+  first.join();
+  EXPECT_TRUE(Reads(old_, 2)) << "another page was written in its place";
+  EXPECT_TRUE(Reads(other_, 1));
+  EXPECT_TRUE(Reads(wanted_, 1));
+  EXPECT_TRUE(Reads(old_, 2));
+}
+
+// As when a page is changed while a flush is under way. The later change has to be
+// written as well, whenever the page goes.
+TEST_F(WhileWritingTest, AChangeDuringAFlushIsNotForgotten) {
+  auto guard = std::make_unique<WritePageGuard>(pool_->FetchPageWrite(old_).value());
+  std::thread first([&] { EXPECT_TRUE(pool_->FlushPage(old_).ok()); });
+  log_.WaitUntilHeld();
+  guard->MarkDirty();
+  guard.reset();
+  log_.LetGo();
+  first.join();
+  const uint64_t before = pool_->stats().pages_written;
+  ASSERT_TRUE(pool_->FlushPage(old_).ok());
+  EXPECT_EQ(pool_->stats().pages_written, before + 1);
 }
 
 }  // namespace

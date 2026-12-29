@@ -6,6 +6,7 @@
 #include "sql_fixture.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace slate {
@@ -986,6 +988,83 @@ TEST_F(SqlCorrectnessTest, ConcurrentReadersWhileTheCatalogChanges) {
   EXPECT_GT(changed, 100);
   EXPECT_EQ(Run("SELECT name FROM slate_tables WHERE table_oid >= 100"), "kept");
   EXPECT_EQ(Run("SELECT COUNT(*) FROM slate_views"), "1");
+}
+
+// A table that is changed all the time, next to one that keeps pushing it out of
+// a small cache, which is what it takes for two threads to miss the same page
+// while a third page is written out. One of the two copies was then forgotten,
+// and committed changes with it.
+TEST(ConcurrentSql, NoChangeIsLostWhenTheCacheIsTooSmall) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("slate_small_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  {
+    DatabaseOptions options;
+    options.buffer_pool_bytes = 512 * 1024;
+    auto opened = Database::Open((dir / "t.slate").string(), options);
+    ASSERT_TRUE(opened.ok()) << opened.status().ToString();
+    Database& database = *opened.value();
+    constexpr int kSmall = 240, kLarge = 3000;
+    {
+      auto c = database.Connect().value();
+      for (const auto& [name, count] : {std::pair{"small", kSmall}, std::pair{"large", kLarge}}) {
+        const std::string table = name;
+        ASSERT_TRUE(c->Execute("CREATE TABLE " + table + " (n INTEGER, s VARCHAR(400))").ok());
+        std::string sql = "INSERT INTO " + table + " VALUES ";
+        for (int i = 0; i < count; ++i) {
+          sql += (i > 0 ? ", (0, '" : "(0, '") + std::string(300, 'a') + "')";
+        }
+        ASSERT_TRUE(c->Execute(sql).ok());
+      }
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> committed{0}, scans{0}, wrong{0}, failed{0};
+    std::vector<std::thread> threads;
+    for (const bool small : {true, false}) {
+      threads.emplace_back([&, small] {
+        auto c = database.Connect().value();
+        const std::string sql =
+            std::string{"UPDATE "} + (small ? "small" : "large") + " SET n = n + 1";
+        while (!stop) {
+          if (!c->Execute(sql).ok()) ++failed;
+          else if (small) ++committed;
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      });
+    }
+    for (int t = 0; t < 6; ++t) {
+      threads.emplace_back([&] {
+        auto c = database.Connect().value();
+        while (!stop) {
+          const int least = committed;
+          auto result = c->Execute("SELECT COUNT(*), MIN(n), MAX(n) FROM small");
+          if (!result.ok()) {
+            ++failed;
+            continue;
+          }
+          const auto& values = result.value().rows[0].values;
+          if (values[0].AsBigInt() != kSmall || values[1].AsInteger() != values[2].AsInteger() ||
+              values[1].AsInteger() < least) {
+            ++wrong;
+            stop = true;
+          }
+          ++scans;
+        }
+      });
+    }
+    for (int i = 0; i < 300 && !stop; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    stop = true;
+    for (auto& thread : threads) thread.join();
+    EXPECT_EQ(wrong, 0) << "after " << committed << " updates and " << scans << " scans";
+    EXPECT_EQ(failed, 0);
+    EXPECT_GT(committed, 0);
+    EXPECT_GT(scans, 0);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 }  // namespace
