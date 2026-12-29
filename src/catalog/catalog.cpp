@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <utility>
 
 namespace slate {
@@ -13,6 +14,31 @@ std::string Lower(std::string_view s) {
   std::string out{s};
   std::transform(out.begin(), out.end(), out.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+// Column positions, as "0,2".
+std::string JoinOrdinals(const std::vector<column_id_t>& columns) {
+  std::string out;
+  for (const column_id_t column : columns) {
+    if (!out.empty()) out += ',';
+    out += std::to_string(column);
+  }
+  return out;
+}
+
+Result<std::vector<column_id_t>> SplitOrdinals(std::string_view text) {
+  std::vector<column_id_t> out;
+  while (!text.empty()) {
+    const std::string_view field = text.substr(0, text.find(','));
+    column_id_t column = 0;
+    const auto [end, error] = std::from_chars(field.data(), field.data() + field.size(), column);
+    if (error != std::errc{} || end != field.data() + field.size()) {
+      return Status::Corruption("the catalog holds a malformed list of columns");
+    }
+    out.push_back(column);
+    text.remove_prefix(std::min(field.size() + 1, text.size()));
+  }
   return out;
 }
 
@@ -65,9 +91,50 @@ const Schema& SysIndexesSchema() {
   return schema;
 }
 
+const Schema& SysConstraintsSchema() {
+  static const Schema schema = BuildOrDie({
+      Column{"table_oid", TypeId::kInteger, 0, false},
+      Column{"name", TypeId::kVarchar, 0, false},
+      Column{"check_text", TypeId::kVarchar, 0, true},      // CHECK, or NULL
+      Column{"columns", TypeId::kVarchar, 0, true},         // the rest is FOREIGN KEY's
+      Column{"ref_table_oid", TypeId::kInteger, 0, true},
+      Column{"ref_columns", TypeId::kVarchar, 0, true},
+      Column{"on_delete", TypeId::kInteger, 0, true},       // a ForeignKeyAction
+      Column{"on_update", TypeId::kInteger, 0, true},
+  });
+  return schema;
+}
+
+const Schema& SysViewsSchema() {
+  static const Schema schema = BuildOrDie({
+      Column{"view_oid", TypeId::kInteger, 0, false},
+      Column{"name", TypeId::kVarchar, 0, false},
+      Column{"definition", TypeId::kVarchar, 0, false},
+  });
+  return schema;
+}
+
+namespace {
+
+struct SystemTable {
+  table_oid_t oid;
+  std::string_view name;
+  const Schema& (*schema)();
+};
+constexpr SystemTable kSystemTables[] = {
+    {kSysTablesOid, kSysTablesName, SysTablesSchema},
+    {kSysColumnsOid, kSysColumnsName, SysColumnsSchema},
+    {kSysIndexesOid, kSysIndexesName, SysIndexesSchema},
+    {kSysConstraintsOid, kSysConstraintsName, SysConstraintsSchema},
+    {kSysViewsOid, kSysViewsName, SysViewsSchema},
+};
+
+}  // namespace
+
 bool IsSystemTable(std::string_view name) {
   const std::string lower = Lower(name);
-  return lower == kSysTablesName || lower == kSysColumnsName || lower == kSysIndexesName;
+  return std::any_of(std::begin(kSystemTables), std::end(kSystemTables),
+                     [&](const SystemTable& table) { return lower == table.name; });
 }
 
 // ---------------------------------------------------------------------------
@@ -94,23 +161,12 @@ Result<std::unique_ptr<Catalog>> Catalog::Open(BufferPoolManager* pool, DiskMana
 // of a few unused pages.
 // ---------------------------------------------------------------------------
 Status Catalog::Bootstrap() {
-  struct Spec {
-    table_oid_t oid;
-    std::string_view name;
-    const Schema& schema;
-  };
-  const Spec specs[] = {
-      {kSysTablesOid, kSysTablesName, SysTablesSchema()},
-      {kSysColumnsOid, kSysColumnsName, SysColumnsSchema()},
-      {kSysIndexesOid, kSysIndexesName, SysIndexesSchema()},
-  };
-
-  for (const Spec& spec : specs) {
+  for (const SystemTable& spec : kSystemTables) {
     SLATE_ASSIGN_OR_RETURN(auto heap, TableHeap::Create(pool_));
     auto info = std::make_unique<TableInfo>();
     info->oid = spec.oid;
     info->name = std::string{spec.name};
-    info->schema = spec.schema;
+    info->schema = spec.schema();
     info->first_page_id = heap.first_page_id();
     info->heap = std::make_unique<TableHeap>(std::move(heap));
     name_index_[Lower(spec.name)] = spec.oid;
@@ -118,16 +174,46 @@ Status Catalog::Bootstrap() {
   }
 
   // Now that the heaps exist, describe them in themselves.
-  for (const Spec& spec : specs) {
+  for (const SystemTable& spec : kSystemTables) {
     TableInfo* info = tables_[spec.oid].get();
     SLATE_RETURN_IF_ERROR(WriteTableRow(spec.oid, spec.name, info->first_page_id, nullptr));
-    SLATE_RETURN_IF_ERROR(WriteColumnRows(spec.oid, spec.schema, nullptr));
+    SLATE_RETURN_IF_ERROR(WriteColumnRows(spec.oid, spec.schema(), nullptr));
   }
 
   next_oid_ = kFirstUserOid;
   disk_->mutable_header().catalog_root_page_id = tables_[kSysTablesOid]->first_page_id;
   SLATE_RETURN_IF_ERROR(pool_->FlushAll());
   return disk_->Checkpoint();  // publishes the root: the commit point
+}
+
+Result<bool> Catalog::AddMissingSystemTables() {
+  std::unique_lock lock(latch_);
+  bool any = false;
+  for (const SystemTable& spec : kSystemTables) {
+    if (tables_.count(spec.oid) != 0) continue;
+    if (name_index_.count(std::string{spec.name}) != 0) {
+      return Status::AlreadyExists("this version of Slate keeps its own data in a table called '" +
+                                   std::string{spec.name} +
+                                   "'; rename yours with the version that made it");
+    }
+    any = true;
+    TxnContext* txn = CatalogTxn();
+    SLATE_ASSIGN_OR_RETURN(auto heap, TableHeap::Create(pool_, log_, txn));
+    auto info = std::make_unique<TableInfo>();
+    info->oid = spec.oid;
+    info->name = std::string{spec.name};
+    info->schema = spec.schema();
+    info->first_page_id = heap.first_page_id();
+    info->heap = std::make_unique<TableHeap>(std::move(heap));
+    // The row in slate_tables goes last: until it is there the table does not
+    // exist, and a crash before it means starting over, some rows too many.
+    SLATE_RETURN_IF_ERROR(DeleteRows(kSysColumnsOid, 0, spec.oid, txn));
+    SLATE_RETURN_IF_ERROR(WriteColumnRows(spec.oid, info->schema, txn));
+    SLATE_RETURN_IF_ERROR(WriteTableRow(spec.oid, spec.name, info->first_page_id, txn));
+    name_index_[std::string{spec.name}] = spec.oid;
+    tables_[spec.oid] = std::move(info);
+  }
+  return any;
 }
 
 // ---------------------------------------------------------------------------
@@ -169,9 +255,9 @@ Status Catalog::Load() {
     info->oid = row.oid;
     info->name = row.name;
     info->first_page_id = row.first_page;
-    if (row.oid == kSysTablesOid)       info->schema = SysTablesSchema();
-    else if (row.oid == kSysColumnsOid) info->schema = SysColumnsSchema();
-    else if (row.oid == kSysIndexesOid) info->schema = SysIndexesSchema();
+    for (const SystemTable& spec : kSystemTables) {
+      if (row.oid == spec.oid) info->schema = spec.schema();
+    }
     info->heap = std::make_unique<TableHeap>(TableHeap::Open(pool_, row.first_page));
     name_index_[Lower(row.name)] = row.oid;
     next_oid_ = std::max<table_oid_t>(next_oid_, row.oid + 1);
@@ -193,7 +279,7 @@ Status Catalog::Load() {
   for (auto& it = column_rows; it != columns_heap->End(); ++it) {
     SLATE_ASSIGN_OR_RETURN(const Value oid_v, it.tuple().GetValue(cs, 0));
     const auto oid = static_cast<table_oid_t>(oid_v.AsInteger());
-    if (oid == kSysTablesOid || oid == kSysColumnsOid || oid == kSysIndexesOid) {
+    if (oid < kFirstUserOid) {
       continue;  // built-in schemas win; these rows exist only to be queryable
     }
     SLATE_ASSIGN_OR_RETURN(const Value ordinal_v, it.tuple().GetValue(cs, 1));
@@ -204,7 +290,7 @@ Status Catalog::Load() {
     SLATE_ASSIGN_OR_RETURN(const Value default_v, it.tuple().GetValue(cs, 6));
 
     const auto raw_type = static_cast<uint8_t>(type_v.AsInteger());
-    if (raw_type == 0 || raw_type > static_cast<uint8_t>(TypeId::kBlob)) {
+    if (raw_type == 0 || raw_type > static_cast<uint8_t>(TypeId::kDecimal)) {
       return Status::Corruption("slate_columns holds unknown type id " +
                                 std::to_string(raw_type));
     }
@@ -236,6 +322,8 @@ Status Catalog::Load() {
   }
 
   SLATE_RETURN_IF_ERROR(LoadIndexes());
+  SLATE_RETURN_IF_ERROR(LoadConstraints());
+  SLATE_RETURN_IF_ERROR(LoadViews());
 
   // Any non-system table with no columns means slate_columns lost rows.
   for (const auto& [oid, info] : tables_) {
@@ -291,11 +379,7 @@ TxnContext* Catalog::CatalogTxn() {
 }
 
 Status Catalog::WriteIndexRow(const IndexInfo& info, TxnContext* txn) {
-  std::string key_columns;
-  for (size_t i = 0; i < info.key_columns.size(); ++i) {
-    if (i > 0) key_columns += ',';
-    key_columns += std::to_string(info.key_columns[i]);
-  }
+  const std::string key_columns = JoinOrdinals(info.key_columns);
   const std::vector<Value> values = {
       Value::Integer(static_cast<int32_t>(info.oid)),
       Value::Integer(static_cast<int32_t>(info.table_oid)),
@@ -335,24 +419,192 @@ Status Catalog::LoadIndexes() {
     info->is_primary = primary_v.AsBoolean();
     info->name = std::string{name_v.AsString()};
 
-    const std::string_view cols = cols_v.AsString();
-    size_t pos = 0;
-    while (pos < cols.size()) {
-      const size_t comma = cols.find(',', pos);
-      const std::string_view field =
-          cols.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
-      if (!field.empty()) {
-        info->key_columns.push_back(static_cast<column_id_t>(std::stoul(std::string{field})));
-      }
-      if (comma == std::string_view::npos) break;
-      pos = comma + 1;
-    }
+    SLATE_ASSIGN_OR_RETURN(info->key_columns, SplitOrdinals(cols_v.AsString()));
 
     next_index_oid_ = std::max<index_oid_t>(next_index_oid_, info->oid + 1);
     index_name_index_[Lower(info->name)] = info->oid;
     indexes_[info->oid] = std::move(info);
   }
   return it.status();
+}
+
+// ---------------------------------------------------------------------------
+// Constraints and views
+// ---------------------------------------------------------------------------
+Status Catalog::LoadConstraints() {
+  auto sys = tables_.find(kSysConstraintsOid);
+  if (sys == tables_.end()) return Status::Ok();
+
+  const Schema& cs = SysConstraintsSchema();
+  auto it = sys->second->heap->Begin();
+  for (; it != sys->second->heap->End(); ++it) {
+    SLATE_ASSIGN_OR_RETURN(const Value table_v, it.tuple().GetValue(cs, 0));
+    SLATE_ASSIGN_OR_RETURN(const Value name_v, it.tuple().GetValue(cs, 1));
+    SLATE_ASSIGN_OR_RETURN(const Value check_v, it.tuple().GetValue(cs, 2));
+    const auto table = tables_.find(static_cast<table_oid_t>(table_v.AsInteger()));
+    if (table == tables_.end()) {
+      return Status::Corruption("slate_constraints references an unknown table");
+    }
+    if (!check_v.IsNull()) {
+      table->second->checks.push_back(
+          CheckInfo{std::string{name_v.AsString()}, std::string{check_v.AsString()}});
+      continue;
+    }
+    SLATE_ASSIGN_OR_RETURN(const Value columns_v, it.tuple().GetValue(cs, 3));
+    SLATE_ASSIGN_OR_RETURN(const Value ref_table_v, it.tuple().GetValue(cs, 4));
+    SLATE_ASSIGN_OR_RETURN(const Value ref_columns_v, it.tuple().GetValue(cs, 5));
+    SLATE_ASSIGN_OR_RETURN(const Value on_delete_v, it.tuple().GetValue(cs, 6));
+    SLATE_ASSIGN_OR_RETURN(const Value on_update_v, it.tuple().GetValue(cs, 7));
+    ForeignKeyInfo key;
+    key.name = std::string{name_v.AsString()};
+    key.table = table->first;
+    key.ref_table = static_cast<table_oid_t>(ref_table_v.AsInteger());
+    SLATE_ASSIGN_OR_RETURN(key.columns, SplitOrdinals(columns_v.AsString()));
+    SLATE_ASSIGN_OR_RETURN(key.ref_columns, SplitOrdinals(ref_columns_v.AsString()));
+    key.on_delete = static_cast<ForeignKeyAction>(on_delete_v.AsInteger());
+    key.on_update = static_cast<ForeignKeyAction>(on_update_v.AsInteger());
+    const auto target = tables_.find(key.ref_table);
+    const auto within = [](const std::vector<column_id_t>& columns, const TableInfo& info) {
+      return std::all_of(columns.begin(), columns.end(),
+                         [&](column_id_t c) { return c < info.schema.column_count(); });
+    };
+    if (target == tables_.end() || key.columns.size() != key.ref_columns.size() ||
+        key.on_delete > ForeignKeyAction::kSetDefault ||
+        key.on_update > ForeignKeyAction::kSetDefault ||
+        !within(key.columns, *table->second) || !within(key.ref_columns, *target->second)) {
+      return Status::Corruption("slate_constraints holds a foreign key that fits no table");
+    }
+    table->second->foreign_keys.push_back(std::move(key));
+  }
+  return it.status();
+}
+
+Status Catalog::LoadViews() {
+  auto sys = tables_.find(kSysViewsOid);
+  if (sys == tables_.end()) return Status::Ok();
+
+  const Schema& vs = SysViewsSchema();
+  auto it = sys->second->heap->Begin();
+  for (; it != sys->second->heap->End(); ++it) {
+    SLATE_ASSIGN_OR_RETURN(const Value oid_v, it.tuple().GetValue(vs, 0));
+    SLATE_ASSIGN_OR_RETURN(const Value name_v, it.tuple().GetValue(vs, 1));
+    SLATE_ASSIGN_OR_RETURN(const Value definition_v, it.tuple().GetValue(vs, 2));
+    auto view = std::make_unique<ViewInfo>();
+    view->oid = static_cast<uint32_t>(oid_v.AsInteger());
+    view->name = std::string{name_v.AsString()};
+    view->definition = std::string{definition_v.AsString()};
+    next_oid_ = std::max<table_oid_t>(next_oid_, view->oid + 1);
+    views_[Lower(view->name)] = std::move(view);
+  }
+  return it.status();
+}
+
+Status Catalog::SetConstraints(table_oid_t oid, std::vector<CheckInfo> checks,
+                               std::vector<ForeignKeyInfo> foreign_keys, TxnContext* txn) {
+  std::unique_lock lock(latch_);
+  auto table = tables_.find(oid);
+  if (table == tables_.end() || oid < kFirstUserOid) {
+    return Status::InvalidArgument("cannot constrain that table");
+  }
+  if (txn == nullptr) txn = CatalogTxn();
+  SLATE_RETURN_IF_ERROR(DeleteRows(kSysConstraintsOid, 0, oid, txn));
+
+  const auto write = [&](const std::vector<Value>& values) -> Status {
+    SLATE_ASSIGN_OR_RETURN(Tuple tuple, Tuple::Build(SysConstraintsSchema(), values));
+    return tables_[kSysConstraintsOid]->heap->InsertTuple(tuple, txn).status();
+  };
+  const Value table_v = Value::Integer(static_cast<int32_t>(oid));
+  for (const CheckInfo& check : checks) {
+    SLATE_RETURN_IF_ERROR(write({table_v, Value::Varchar(check.name), Value::Varchar(check.text),
+                                 Value::Null(TypeId::kVarchar), Value::Null(TypeId::kInteger),
+                                 Value::Null(TypeId::kVarchar), Value::Null(TypeId::kInteger),
+                                 Value::Null(TypeId::kInteger)}));
+  }
+  for (ForeignKeyInfo& key : foreign_keys) {
+    key.table = oid;
+    const std::string columns = JoinOrdinals(key.columns);
+    const std::string ref_columns = JoinOrdinals(key.ref_columns);
+    SLATE_RETURN_IF_ERROR(write({table_v, Value::Varchar(key.name), Value::Null(TypeId::kVarchar),
+                                 Value::Varchar(columns),
+                                 Value::Integer(static_cast<int32_t>(key.ref_table)),
+                                 Value::Varchar(ref_columns),
+                                 Value::Integer(static_cast<int32_t>(key.on_delete)),
+                                 Value::Integer(static_cast<int32_t>(key.on_update))}));
+  }
+  table->second->checks = std::move(checks);
+  table->second->foreign_keys = std::move(foreign_keys);
+  version_.fetch_add(1, std::memory_order_release);
+  return Status::Ok();
+}
+
+std::vector<const ForeignKeyInfo*> Catalog::ReferencesTo(table_oid_t table) {
+  std::shared_lock lock(latch_);
+  std::vector<const ForeignKeyInfo*> out;
+  for (const auto& [oid, info] : tables_) {
+    for (const ForeignKeyInfo& key : info->foreign_keys) {
+      if (key.ref_table == table) out.push_back(&key);
+    }
+  }
+  return out;
+}
+
+IndexInfo* Catalog::FindUniqueIndex(table_oid_t table, std::vector<column_id_t> columns) {
+  std::shared_lock lock(latch_);
+  std::sort(columns.begin(), columns.end());
+  for (const auto& [oid, info] : indexes_) {
+    if (info->table_oid != table || !info->is_unique) continue;
+    std::vector<column_id_t> key = info->key_columns;
+    std::sort(key.begin(), key.end());
+    if (key == columns) return info.get();
+  }
+  return nullptr;
+}
+
+Status Catalog::CreateView(std::string_view name, std::string_view definition, TxnContext* txn) {
+  if (name.empty()) return Status::InvalidArgument("view name cannot be empty");
+  std::unique_lock lock(latch_);
+  const std::string key = Lower(name);
+  if (name_index_.count(key) != 0 || views_.count(key) != 0) {
+    return Status::AlreadyExists("'" + std::string{name} + "' already exists");
+  }
+  if (txn == nullptr) txn = CatalogTxn();
+  auto view = std::make_unique<ViewInfo>();
+  view->oid = next_oid_++;
+  view->name = std::string{name};
+  view->definition = std::string{definition};
+  const std::vector<Value> values = {Value::Integer(static_cast<int32_t>(view->oid)),
+                                     Value::Varchar(name), Value::Varchar(definition)};
+  SLATE_ASSIGN_OR_RETURN(Tuple tuple, Tuple::Build(SysViewsSchema(), values));
+  SLATE_RETURN_IF_ERROR(tables_[kSysViewsOid]->heap->InsertTuple(tuple, txn).status());
+  views_[key] = std::move(view);
+  version_.fetch_add(1, std::memory_order_release);
+  return Status::Ok();
+}
+
+Status Catalog::DropView(std::string_view name, TxnContext* txn) {
+  std::unique_lock lock(latch_);
+  auto view = views_.find(Lower(name));
+  if (view == views_.end()) return Status::NotFound("no such view: " + std::string{name});
+  SLATE_RETURN_IF_ERROR(
+      DeleteRows(kSysViewsOid, 0, view->second->oid, txn != nullptr ? txn : CatalogTxn()));
+  views_.erase(view);
+  version_.fetch_add(1, std::memory_order_release);
+  return Status::Ok();
+}
+
+const ViewInfo* Catalog::GetView(std::string_view name) {
+  std::shared_lock lock(latch_);
+  const auto view = views_.find(Lower(name));
+  return view == views_.end() ? nullptr : view->second.get();
+}
+
+std::vector<const ViewInfo*> Catalog::Views() {
+  std::shared_lock lock(latch_);
+  std::vector<const ViewInfo*> out;
+  for (const auto& [name, view] : views_) out.push_back(view.get());
+  std::sort(out.begin(), out.end(),
+            [](const ViewInfo* a, const ViewInfo* b) { return a->oid < b->oid; });
+  return out;
 }
 
 Result<IndexInfo*> Catalog::CreateIndex(std::string_view name, table_oid_t table,
@@ -426,7 +678,9 @@ std::vector<IndexInfo*> Catalog::GetTableIndexes(table_oid_t table) {
 Status Catalog::DeleteRows(table_oid_t system, column_id_t key, uint32_t oid, TxnContext* txn) {
   // Collect first, delete second: mutating a heap while scanning it is asking
   // for trouble, and the row counts here are tiny.
-  const TableInfo& table = *tables_[system];
+  const auto found = tables_.find(system);
+  if (found == tables_.end()) return Status::Ok();   // not created yet; so no rows
+  const TableInfo& table = *found->second;
   std::vector<RID> victims;
   auto it = table.heap->Begin();
   for (; it != table.heap->End(); ++it) {
@@ -464,6 +718,7 @@ Status Catalog::Reload() {
   tables_.clear();
   index_name_index_.clear();
   indexes_.clear();
+  views_.clear();
   SLATE_RETURN_IF_ERROR(Load());
   for (auto& [oid, info] : tables_) info->heap->set_log(log_);
   version_.fetch_add(1, std::memory_order_release);
@@ -498,7 +753,7 @@ Result<TableInfo*> Catalog::CreateTable(std::string_view name, const Schema& sch
   }
 
   std::unique_lock lock(latch_);
-  if (name_index_.count(Lower(name)) != 0) {
+  if (name_index_.count(Lower(name)) != 0 || views_.count(Lower(name)) != 0) {
     return Status::AlreadyExists("table '" + std::string{name} + "' already exists");
   }
 
@@ -547,7 +802,7 @@ Status Catalog::RenameTable(table_oid_t oid, std::string_view name, TxnContext* 
     return Status::InvalidArgument("cannot rename that table");
   }
   const auto taken = name_index_.find(Lower(name));
-  if (taken != name_index_.end() && taken->second != oid) {
+  if ((taken != name_index_.end() && taken->second != oid) || views_.count(Lower(name)) != 0) {
     return Status::AlreadyExists("table '" + std::string{name} + "' already exists");
   }
   if (txn == nullptr) txn = CatalogTxn();
@@ -601,6 +856,7 @@ Status Catalog::DropTable(std::string_view name, TxnContext* txn) {
   for (const index_oid_t index : doomed) SLATE_RETURN_IF_ERROR(DropIndexLocked(index, txn));
   SLATE_RETURN_IF_ERROR(DeleteRows(kSysTablesOid, 0, oid, txn));
   SLATE_RETURN_IF_ERROR(DeleteRows(kSysColumnsOid, 0, oid, txn));
+  SLATE_RETURN_IF_ERROR(DeleteRows(kSysConstraintsOid, 0, oid, txn));
   table->second->heap.reset();
   tables_.erase(table);
   name_index_.erase(indexed);

@@ -20,7 +20,8 @@ namespace slate {
 struct Column {
   std::string name;
   TypeId type = TypeId::kInvalid;
-  uint32_t max_length = 0;   // declared VARCHAR(n) limit; 0 = unbounded
+  uint32_t max_length = 0;   // declared VARCHAR(n) limit, 0 = unbounded; see
+                             // DecimalLength for DECIMAL(p, s)
   bool nullable = true;
   // DEFAULT, as text (see ParseValue). Unset means NULL.
   std::optional<std::string> default_text = std::nullopt;

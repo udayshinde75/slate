@@ -1,5 +1,6 @@
 #include <slate/value.h>
 
+#include "decimal.h"
 #include "macros.h"
 #include "value_cast.h"
 
@@ -47,9 +48,20 @@ const char* TypeName(TypeId type) noexcept {
     case TypeId::kVarchar:   return "VARCHAR";
     case TypeId::kText:      return "TEXT";
     case TypeId::kBlob:      return "BLOB";
+    case TypeId::kDecimal:   return "DECIMAL";
   }
   return "UNKNOWN";
 }
+
+std::string TypeText(TypeId type, uint32_t length) {
+  std::string out = TypeName(type);
+  if (length == 0) return out;
+  if (type != TypeId::kDecimal) return out + "(" + std::to_string(length) + ")";
+  return out + "(" + std::to_string(DecimalPrecision(length)) + "," +
+         std::to_string(DecimalScale(length)) + ")";
+}
+
+Result<Value> Value::ParseDecimal(std::string_view text) { return DecimalParse(text); }
 
 Result<int64_t> Value::GetBigInt() const {
   if (is_null_) return Status::InvalidArgument("value is NULL");
@@ -69,6 +81,7 @@ Result<double> Value::GetDouble() const {
   switch (type_) {
     case TypeId::kFloat:  return static_cast<double>(f_);
     case TypeId::kDouble: return d_;
+    case TypeId::kDecimal: return DecimalToDouble(*this);
     default: {
       auto as_int = GetBigInt();
       if (!as_int.ok()) {
@@ -97,6 +110,22 @@ std::optional<int> Value::Compare(const Value& other) const {
     const std::string_view b{other.str_.data, other.str_.size};
     const int c = a.compare(b);
     return c < 0 ? -1 : (c > 0 ? 1 : 0);
+  }
+
+  if (type_ == TypeId::kDecimal || other.type_ == TypeId::kDecimal) {
+    if (type_ != TypeId::kDecimal) {
+      const std::optional<int> reversed = other.Compare(*this);
+      return reversed.has_value() ? std::optional<int>{-*reversed} : std::nullopt;
+    }
+    if (other.type_ == TypeId::kDecimal) return DecimalCompare(*this, other);
+    if (IsFloating(other.type_)) {
+      const double number = other.GetDouble().value();
+      if (std::isnan(number)) return std::nullopt;
+      return DecimalCompareDouble(*this, number);
+    }
+    const auto integer = other.GetBigInt();
+    if (!integer.ok()) return std::nullopt;
+    return DecimalCompare(*this, DecimalFromInteger(integer.value()));
   }
 
   // Promote to double when either side is floating point, otherwise compare as
@@ -145,6 +174,7 @@ bool Value::Identical(const Value& other) const {
     case TypeId::kDouble:  return std::memcmp(&d_, &other.d_, sizeof(d_)) == 0;
     case TypeId::kInteger:
     case TypeId::kDate:    return i32_ == other.i32_;
+    case TypeId::kDecimal: return scale_ == other.scale_ && AsDecimal() == other.AsDecimal();
     default:               return i64_ == other.i64_;
   }
 }
@@ -162,6 +192,7 @@ std::string Value::ToString() const {
     case TypeId::kVarchar:
     case TypeId::kText:    return std::string{str_.data, str_.size};
     case TypeId::kBlob:    return "<blob " + std::to_string(str_.size) + " bytes>";
+    case TypeId::kDecimal: return DecimalToString(*this);
     case TypeId::kInvalid: return "<invalid>";
   }
   return "<unknown>";

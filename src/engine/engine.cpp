@@ -14,6 +14,30 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
 
   DiskManagerOptions dopts;
   dopts.sync_mode = options.sync_mode;
+  // The log comes first. If the database were marked as in use before its log was
+  // there, a crash between the two would look like a log that has been lost.
+  const auto open_log = [&](const DatabaseHeader& header) -> Status {
+    const bool closed_properly = header.clean_shutdown();
+    LogManagerOptions lopts = options.log;
+    lopts.sync_mode = options.sync_mode;
+    lopts.trim_torn_tail = !closed_properly;   // only a crash can leave one
+    std::filesystem::path wal = path;
+    wal += ".wal";
+    SLATE_ASSIGN_OR_RETURN(engine->log_, LogManager::Open(wal, lopts));
+
+    // A log that ends before the last checkpoint is not this database's: the file
+    // was deleted, or left behind when the database was copied.
+    const lsn_t checkpoint = header.last_checkpoint_lsn;
+    if (checkpoint == kInvalidLsn || engine->log_->next_lsn() >= checkpoint) return Status::Ok();
+    if (!closed_properly) {
+      return Status::Corruption("the database was not closed properly, and its log " +
+                                wal.string() + " is missing or out of date");
+    }
+    // After a clean shutdown nothing in it is needed, but LSNs must still go on
+    // from where they were, or recovery would take new changes for old ones.
+    return engine->log_->Reset(checkpoint);
+  };
+  dopts.before_use = open_log;
   SLATE_ASSIGN_OR_RETURN(engine->disk_, DiskManager::Open(path, dopts));
 
   // Whether recovery is needed is decided BEFORE anything else touches the
@@ -24,24 +48,10 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
   // failing included -- must leave the next open to run recovery.
   engine->disk_->set_clean_on_close(false);
 
-  LogManagerOptions lopts = options.log;
-  lopts.sync_mode = options.sync_mode;
-  lopts.trim_torn_tail = !clean;   // only a crash can leave one
-  std::filesystem::path wal = path;
-  wal += ".wal";
-  SLATE_ASSIGN_OR_RETURN(engine->log_, LogManager::Open(wal, lopts));
-
-  // A log that ends before the last checkpoint is not this database's: the file
-  // was deleted, or left behind when the database was copied.
-  const lsn_t checkpoint = engine->disk_->header().last_checkpoint_lsn;
-  if (checkpoint != kInvalidLsn && engine->log_->next_lsn() < checkpoint) {
-    if (!clean) {
-      return Status::Corruption("the database was not closed properly, and its log " +
-                                wal.string() + " is missing or out of date");
-    }
-    // After a clean shutdown nothing in it is needed, but LSNs must still go on
-    // from where they were, or recovery would take new changes for old ones.
-    SLATE_RETURN_IF_ERROR(engine->log_->Reset(checkpoint));
+  if (engine->log_ == nullptr) {   // a new file
+    DatabaseHeader fresh;
+    fresh.set_clean_shutdown(true);
+    SLATE_RETURN_IF_ERROR(open_log(fresh));
   }
 
   SLATE_ASSIGN_OR_RETURN(engine->pool_,
@@ -104,6 +114,13 @@ Result<std::unique_ptr<Engine>> Engine::Open(const std::filesystem::path& path,
   // What the log said is on disk now. Starting afresh keeps the next recovery
   // from reading all of it again.
   if (recovering) SLATE_RETURN_IF_ERROR(engine->TrimLog(engine->next_txn_id_));
+
+  if (engine->disk_->header().format_version < kFormatVersion) {
+    // The version is written before anything can use what is new in it.
+    SLATE_RETURN_IF_ERROR(engine->catalog_->AddMissingSystemTables().status());
+    engine->disk_->mutable_header().format_version = kFormatVersion;
+    SLATE_RETURN_IF_ERROR(engine->TrimLog(engine->next_txn_id_));
+  }
   engine->opened_ = true;
   return engine;
 }

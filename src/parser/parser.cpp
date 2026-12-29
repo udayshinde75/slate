@@ -1,8 +1,10 @@
 #include "parser.h"
 
+#include "../common/decimal.h"
 #include "../common/macros.h"
 
 #include <cctype>
+#include <charconv>
 #include <string>
 #include <vector>
 
@@ -198,20 +200,7 @@ Result<Statement*> Parser::ParseSelect() {
   }
   if (!with.empty()) stmt->with = Intern(with);
   if (Match(TokenType::kOrder)) {
-    SLATE_RETURN_IF_ERROR(Expect(TokenType::kBy, "ORDER BY").status());
-    std::vector<OrderByItem> order;
-    do {
-      OrderByItem item{};
-      SLATE_ASSIGN_OR_RETURN(item.expr, ParseExpr(0));
-      if (Match(TokenType::kDesc)) {
-        item.descending = true;
-        item.nulls_first = false;   // SQL default: NULLS LAST for DESC
-      } else {
-        Match(TokenType::kAsc);
-      }
-      order.push_back(item);
-    } while (Match(TokenType::kComma));
-    stmt->order_by = Intern(order);
+    SLATE_ASSIGN_OR_RETURN(stmt->order_by, ParseOrderBy());
   }
   if (Match(TokenType::kLimit)) {
     SLATE_ASSIGN_OR_RETURN(stmt->limit, ParseExpr(0));
@@ -423,6 +412,17 @@ Result<Statement*> Parser::ParseDelete() {
   return static_cast<Statement*>(stmt);
 }
 
+Result<uint32_t> Parser::ParseSize(const char* context) {
+  SLATE_ASSIGN_OR_RETURN(const Token size, Expect(TokenType::kNumericLiteral, context));
+  int32_t value = 0;
+  const char* const end = size.text.data() + size.text.size();
+  const auto [stopped, error] = std::from_chars(size.text.data(), end, value);
+  if (error != std::errc{} || stopped != end) {
+    return ErrorAt(size, std::string{context} + " must be a whole number up to 2147483647");
+  }
+  return static_cast<uint32_t>(value);
+}
+
 Result<TypeId> Parser::ParseTypeName(uint32_t* length) {
   *length = 0;
   const Token& token = Advance();
@@ -440,13 +440,12 @@ Result<TypeId> Parser::ParseTypeName(uint32_t* length) {
     case TokenType::kTimestamp: type = TypeId::kTimestamp; break;
     case TokenType::kVarchar:   type = TypeId::kVarchar; break;
     case TokenType::kIdentifier: {
-      // Other names for the types there are. SMALLINT and REAL get a type at least
-      // as wide. DECIMAL is absent on purpose: storing money as a DOUBLE without
-      // saying so would be worse than refusing it.
+      // SMALLINT and REAL get a type at least as wide.
       std::string name{token.value};
       for (char& c : name) c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
       if (name == "smallint") type = TypeId::kInteger;
       if (name == "real") type = TypeId::kFloat;
+      if (name == "decimal" || name == "numeric" || name == "dec") type = TypeId::kDecimal;
       if (name == "bool") type = TypeId::kBoolean;
       if (name == "char" || name == "character") type = TypeId::kVarchar;
       if (type != TypeId::kInvalid) break;
@@ -457,8 +456,17 @@ Result<TypeId> Parser::ParseTypeName(uint32_t* length) {
                                 TokenTypeName(token.type));
   }
   if (Match(TokenType::kLParen)) {
-    SLATE_ASSIGN_OR_RETURN(const Token size, Expect(TokenType::kNumericLiteral, "type length"));
-    *length = static_cast<uint32_t>(std::stoul(std::string{size.text}));
+    SLATE_ASSIGN_OR_RETURN(*length, ParseSize("type length"));
+    if (type == TypeId::kDecimal) {
+      uint32_t scale = 0;
+      if (Match(TokenType::kComma)) {
+        SLATE_ASSIGN_OR_RETURN(scale, ParseSize("DECIMAL scale"));
+      }
+      if (*length < 1 || *length > kMaxDecimalDigits || scale > *length) {
+        return ErrorAt(token, "DECIMAL(p, s) needs p from 1 to 38 and s from 0 to p");
+      }
+      *length = DecimalLength(*length, scale);
+    }
     SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "type length").status());
   }
   return type;
@@ -486,13 +494,85 @@ Result<std::span<std::string_view>> Parser::ParseColumnNames(const char* context
   return Intern(names);
 }
 
-Result<ColumnDef> Parser::ParseColumnDef() {
+std::string_view Parser::TextSince(const Token& first) const {
+  const Token& last = tokens_[pos_ - 1];
+  return {first.text.data(),
+          static_cast<size_t>(last.text.data() + last.text.size() - first.text.data())};
+}
+
+Result<std::string_view> Parser::ParseConstraintName() {
+  if (!Match(TokenType::kConstraint)) return std::string_view{};
+  SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "CONSTRAINT"));
+  return name.value;
+}
+
+Result<std::string_view> Parser::ParseCheck() {
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kCheck, "CHECK").status());
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kLParen, "CHECK").status());
+  const Token first = Peek();
+  SLATE_RETURN_IF_ERROR(ParseExpr(0).status());
+  const std::string_view text = TextSince(first);
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kRParen, "CHECK").status());
+  return text;
+}
+
+Status Parser::ParseReferences(ConstraintDef* constraint) {
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kReferences, "FOREIGN KEY").status());
+  SLATE_ASSIGN_OR_RETURN(const Token table, Expect(TokenType::kIdentifier, "REFERENCES"));
+  constraint->ref_table = table.value;
+  if (Check(TokenType::kLParen)) {
+    SLATE_ASSIGN_OR_RETURN(constraint->ref_columns, ParseColumnNames("REFERENCES"));
+  }
+  while (Match(TokenType::kOn)) {
+    const bool deleting = Match(TokenType::kDelete);
+    if (!deleting) SLATE_RETURN_IF_ERROR(Expect(TokenType::kUpdate, "ON").status());
+    ForeignKeyAction action = ForeignKeyAction::kNoAction;
+    if (Match(TokenType::kSet)) {
+      const bool to_default = Match(TokenType::kDefault);
+      if (!to_default) SLATE_RETURN_IF_ERROR(Expect(TokenType::kNull, "SET").status());
+      action = to_default ? ForeignKeyAction::kSetDefault : ForeignKeyAction::kSetNull;
+    } else if (MatchWord("cascade")) {
+      action = ForeignKeyAction::kCascade;
+    } else if (MatchWord("restrict")) {
+      action = ForeignKeyAction::kRestrict;
+    } else if (!MatchWord("no") || !MatchWord("action")) {
+      return ErrorAt(Peek(), "expected CASCADE, RESTRICT, SET NULL, SET DEFAULT or NO ACTION");
+    }
+    (deleting ? constraint->on_delete : constraint->on_update) = action;
+  }
+  return Status::Ok();
+}
+
+Result<ConstraintDef> Parser::ParseTableConstraint(std::string_view name) {
+  ConstraintDef constraint{};
+  constraint.name = name;
+  if (Check(TokenType::kCheck)) {
+    SLATE_ASSIGN_OR_RETURN(constraint.check, ParseCheck());
+    return constraint;
+  }
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kForeign, "a constraint").status());
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kKey, "FOREIGN KEY").status());
+  SLATE_ASSIGN_OR_RETURN(constraint.columns, ParseColumnNames("FOREIGN KEY"));
+  SLATE_RETURN_IF_ERROR(ParseReferences(&constraint));
+  return constraint;
+}
+
+Result<ColumnDef> Parser::ParseColumnDef(std::vector<ConstraintDef>* constraints) {
   ColumnDef column{};
   SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "column definition"));
   column.name = name.value;
+  const Token type = Peek();
   SLATE_ASSIGN_OR_RETURN(column.type, ParseTypeName(&column.length));
+  // The standard makes a bare DECIMAL a whole number, which would quietly drop
+  // the cents.
+  if (column.type == TypeId::kDecimal && column.length == 0) {
+    return ErrorAt(type, "say how many digits the column holds and how many come after the "
+                         "point, such as DECIMAL(12, 2)");
+  }
 
   for (;;) {
+    const Token start = Peek();
+    SLATE_ASSIGN_OR_RETURN(const std::string_view constraint_name, ParseConstraintName());
     if (Match(TokenType::kNot)) {
       SLATE_RETURN_IF_ERROR(Expect(TokenType::kNull, "NOT NULL").status());
       column.nullable = false;
@@ -502,8 +582,22 @@ Result<ColumnDef> Parser::ParseColumnDef() {
       SLATE_RETURN_IF_ERROR(Expect(TokenType::kKey, "PRIMARY KEY").status());
       column.primary_key = true;
       column.nullable = false;   // PRIMARY KEY implies NOT NULL
+      if (!constraint_name.empty()) column.key_name = constraint_name;
     } else if (Match(TokenType::kUnique)) {
       column.unique = true;
+      if (!constraint_name.empty()) column.key_name = constraint_name;
+    } else if (Check(TokenType::kCheck) || Check(TokenType::kReferences)) {
+      ConstraintDef constraint{};
+      constraint.name = constraint_name;
+      constraint.columns = Intern(std::vector<std::string_view>{column.name});
+      if (Check(TokenType::kCheck)) {
+        SLATE_ASSIGN_OR_RETURN(constraint.check, ParseCheck());
+      } else {
+        SLATE_RETURN_IF_ERROR(ParseReferences(&constraint));
+      }
+      constraints->push_back(constraint);
+    } else if (!constraint_name.empty()) {
+      return ErrorAt(start, "expected a constraint after CONSTRAINT and its name");
     } else if (Match(TokenType::kDefault)) {
       SLATE_ASSIGN_OR_RETURN(column.default_value, ParseExpr(0));
     } else {
@@ -533,6 +627,7 @@ Result<Statement*> Parser::ParseCreate() {
   }
 
   if (unique) return ErrorAt(start, "UNIQUE is only valid for CREATE INDEX");
+  if (MatchWord("view")) return ParseCreateView(start);
   SLATE_RETURN_IF_ERROR(Expect(TokenType::kTable, "CREATE").status());
   const bool if_not_exists = MatchIfExists(/*negated=*/true);
   SLATE_ASSIGN_OR_RETURN(const Token table, Expect(TokenType::kIdentifier, "CREATE TABLE"));
@@ -543,23 +638,31 @@ Result<Statement*> Parser::ParseCreate() {
   stmt->if_not_exists = if_not_exists;
 
   std::vector<ColumnDef> columns;
-  std::vector<std::span<std::string_view>> unique_keys;
+  std::vector<CreateTableStmt::UniqueKey> unique_keys;
+  std::vector<ConstraintDef> constraints;
   do {
+    SLATE_ASSIGN_OR_RETURN(const std::string_view name, ParseConstraintName());
     // Table-level PRIMARY KEY (a, b), as opposed to a column definition.
     if (Check(TokenType::kPrimary)) {
       Advance();
       SLATE_RETURN_IF_ERROR(Expect(TokenType::kKey, "PRIMARY KEY").status());
       if (!stmt->primary_key.empty()) return ErrorAt(start, "a table has only one PRIMARY KEY");
       SLATE_ASSIGN_OR_RETURN(stmt->primary_key, ParseColumnNames("PRIMARY KEY"));
+      stmt->primary_key_name = name;
       continue;
     }
     if (Match(TokenType::kUnique)) {
       SLATE_ASSIGN_OR_RETURN(auto key, ParseColumnNames("UNIQUE"));
-      unique_keys.push_back(key);
+      unique_keys.push_back(CreateTableStmt::UniqueKey{name, key});
+      continue;
+    }
+    if (!name.empty() || Check(TokenType::kCheck) || Check(TokenType::kForeign)) {
+      SLATE_ASSIGN_OR_RETURN(const ConstraintDef constraint, ParseTableConstraint(name));
+      constraints.push_back(constraint);
       continue;
     }
 
-    SLATE_ASSIGN_OR_RETURN(const ColumnDef column, ParseColumnDef());
+    SLATE_ASSIGN_OR_RETURN(const ColumnDef column, ParseColumnDef(&constraints));
     columns.push_back(column);
   } while (Match(TokenType::kComma));
 
@@ -567,6 +670,26 @@ Result<Statement*> Parser::ParseCreate() {
   if (columns.empty()) return ErrorAt(start, "a table needs at least one column");
   stmt->columns = Intern(columns);
   stmt->unique_keys = Intern(unique_keys);
+  stmt->constraints = Intern(constraints);
+  return static_cast<Statement*>(stmt);
+}
+
+Result<Statement*> Parser::ParseCreateView(const Token& start) {
+  const Token first = start;
+  auto* stmt = MakeNode<CreateViewStmt>(NodeType::kCreateViewStmt, first);
+  stmt->if_not_exists = MatchIfExists(/*negated=*/true);
+  SLATE_ASSIGN_OR_RETURN(const Token view, Expect(TokenType::kIdentifier, "CREATE VIEW"));
+  stmt->view = view.value;
+  if (Check(TokenType::kLParen)) {
+    SLATE_ASSIGN_OR_RETURN(stmt->columns, ParseColumnNames("CREATE VIEW"));
+  }
+  SLATE_RETURN_IF_ERROR(Expect(TokenType::kAs, "CREATE VIEW").status());
+  if (!AtSelect() && !Check(TokenType::kLParen)) {
+    return ErrorAt(Peek(), "expected a query after CREATE VIEW ... AS");
+  }
+  SLATE_ASSIGN_OR_RETURN(Statement* query, ParseSelect());
+  stmt->query = static_cast<SelectStmt*>(query);
+  stmt->text = TextSince(first);
   return static_cast<Statement*>(stmt);
 }
 
@@ -582,12 +705,30 @@ Result<Statement*> Parser::ParseAlter(const Token& start) {
   };
 
   if (MatchWord("add")) {
-    skip_column();
-    stmt->action = AlterAction::kAddColumn;
-    SLATE_ASSIGN_OR_RETURN(stmt->column, ParseColumnDef());
+    std::vector<ConstraintDef> constraints;
+    SLATE_ASSIGN_OR_RETURN(const std::string_view name, ParseConstraintName());
+    if (Check(TokenType::kUnique) || Check(TokenType::kPrimary)) {
+      return ErrorAt(Peek(), "keys cannot be added to an existing table; use CREATE UNIQUE INDEX");
+    }
+    if (!name.empty() || Check(TokenType::kCheck) || Check(TokenType::kForeign)) {
+      stmt->action = AlterAction::kAddConstraint;
+      SLATE_ASSIGN_OR_RETURN(const ConstraintDef constraint, ParseTableConstraint(name));
+      constraints.push_back(constraint);
+    } else {
+      skip_column();
+      stmt->action = AlterAction::kAddColumn;
+      SLATE_ASSIGN_OR_RETURN(stmt->column, ParseColumnDef(&constraints));
+    }
+    stmt->constraints = Intern(constraints);
     return static_cast<Statement*>(stmt);
   }
   if (Match(TokenType::kDrop)) {
+    if (Match(TokenType::kConstraint)) {
+      stmt->action = AlterAction::kDropConstraint;
+      SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "DROP CONSTRAINT"));
+      stmt->old_name = name.value;
+      return static_cast<Statement*>(stmt);
+    }
     skip_column();
     stmt->action = AlterAction::kDropColumn;
     SLATE_ASSIGN_OR_RETURN(const Token name, Expect(TokenType::kIdentifier, "DROP COLUMN"));
@@ -619,6 +760,13 @@ Result<Statement*> Parser::ParseDrop() {
     auto* stmt = MakeNode<DropIndexStmt>(NodeType::kDropIndexStmt, start);
     stmt->index = index.value;
     stmt->if_exists = if_exists;
+    return static_cast<Statement*>(stmt);
+  }
+  if (MatchWord("view")) {
+    auto* stmt = MakeNode<DropViewStmt>(NodeType::kDropViewStmt, start);
+    stmt->if_exists = MatchIfExists(/*negated=*/false);
+    SLATE_ASSIGN_OR_RETURN(const Token view, Expect(TokenType::kIdentifier, "DROP VIEW"));
+    stmt->view = view.value;
     return static_cast<Statement*>(stmt);
   }
   SLATE_RETURN_IF_ERROR(Expect(TokenType::kTable, "DROP").status());

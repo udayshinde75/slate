@@ -125,7 +125,8 @@ Status RunDotCommand(const std::string& line, Connection* connection, std::ostre
     return Status::Ok();
   }
   if (command == ".tables") {
-    auto result = connection->Execute("SELECT name FROM slate_tables");
+    auto result = connection->Execute("SELECT name, 'table' AS type FROM slate_tables UNION ALL "
+                                      "SELECT name, 'view' FROM slate_views");
     if (!result.ok()) return std::move(result).status();
     PrintResult(result.value(), out);
     return Status::Ok();
@@ -139,15 +140,21 @@ Status RunDotCommand(const std::string& line, Connection* connection, std::ostre
         "WHERE LOWER(t.name) = LOWER(?) ORDER BY c.ordinal",
         name);
     if (!result.ok()) return std::move(result).status();
-    if (result.value().rows.empty()) return Status::NotFound("no such table: " + argument);
+    if (result.value().rows.empty()) {
+      auto view = connection->Execute(
+          "SELECT definition FROM slate_views WHERE LOWER(name) = LOWER(?)", name);
+      if (!view.ok()) return std::move(view).status();
+      if (view.value().rows.empty()) return Status::NotFound("no such table: " + argument);
+      out << view.value().rows[0].values[0].ToString() << ";\n";
+      return Status::Ok();
+    }
     QueryResult shown;
     shown.has_result_set = true;
     shown.column_names = {"column", "type", "nullable", "default"};
     for (const Row& column : result.value().rows) {
-      std::string type = TypeName(static_cast<TypeId>(column.values[1].AsInteger()));
-      if (column.values[2].AsInteger() > 0) {
-        type += "(" + std::to_string(column.values[2].AsInteger()) + ")";
-      }
+      const std::string type =
+          TypeText(static_cast<TypeId>(column.values[1].AsInteger()),
+                   static_cast<uint32_t>(column.values[2].AsInteger()));
       Row row;
       row.values.push_back(row.Own(column.values[0].AsString()));
       row.values.push_back(row.Own(type));
@@ -170,7 +177,7 @@ Status RunDotCommand(const std::string& line, Connection* connection, std::ostre
 }
 
 int Main(int argc, char** argv) {
-  if (argc < 2) {
+  if (argc < 2 || argv[1][0] == '-') {   // an option is not a file to create
     std::fprintf(stderr, "usage: slate-cli <database-path>\n");
     return 2;
   }

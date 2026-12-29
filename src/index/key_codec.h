@@ -26,6 +26,8 @@
 //   float/double IEEE bits big-endian; if negative flip ALL bits, else flip
 //                only the sign bit. Handles -0.0 < +0.0 and puts negatives
 //                below positives, which raw IEEE bits do not.
+//   decimal      the digits as a 16-byte signed int. Every value in a column has
+//                the column's scale, so the digits alone order them.
 //   string/blob  escape 0x00 as 0x00 0xFF, terminate with 0x00 0x00. The
 //                escape is what keeps the encoding prefix-free: without it
 //                "a\0b" and "a" would be indistinguishable, and with a plain
@@ -68,6 +70,7 @@ struct KeyColumn {
   TypeId type = TypeId::kInvalid;
   SortOrder order = SortOrder::kAscending;
   NullOrder nulls = NullOrder::kNullsFirst;
+  uint32_t length = 0;         // Column::max_length; a DECIMAL's scale is in it
 };
 
 // The key definition: which columns, in what direction, with NULLs where.

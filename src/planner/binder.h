@@ -45,6 +45,12 @@ struct BoundStatement {
   // What the statement touches, which is what has to be locked before it runs.
   std::set<table_oid_t> tables_read;
   std::set<table_oid_t> tables_written;
+  std::set<uint32_t> views_read;
+  // For every table the statement can write to, by itself or through a foreign
+  // key, the CHECKs its rows must meet.
+  std::map<table_oid_t, std::vector<BoundCheck>> checks;
+  // The SQL of the views and CHECKs in use. The plan points into it.
+  std::vector<std::unique_ptr<ParseResult>> parsed;
   bool explain = false;                       // EXPLAIN: show the plan, do not run it
 };
 
@@ -64,6 +70,9 @@ class Binder {
   // wrong choices, which is worse.
   static Result<BoundStatement> BindForcingIndexes(const ParseResult& parsed,
                                                    Catalog* catalog);
+
+  // An error if some view no longer makes sense. For after a table has changed.
+  static Status CheckViews(Catalog* catalog);
 
  private:
   Binder(BoundStatement* out, Catalog* catalog, bool force_indexes = false)
@@ -105,7 +114,43 @@ class Binder {
   Result<const BoundExpr*> BindDefault(const ColumnDef& def);
   Result<std::unique_ptr<LogicalOp>> BindTransaction(const TransactionStmt* stmt);
 
+  // --- constraints and views (binder_constraints.cpp) -----------------------
+  Result<std::unique_ptr<LogicalOp>> BindCreateView(const CreateViewStmt* stmt);
+  Result<std::unique_ptr<LogicalOp>> BindDropView(const DropViewStmt* stmt);
+  Result<std::unique_ptr<LogicalOp>> BindView(const ViewInfo* view, std::string name);
+  static Result<BoundStatement> BindViewAlone(const ViewInfo* view, Catalog* catalog);
+  // An error if a view reads the table and, unless `name` is empty, mentions it.
+  Status CheckNoViewUses(const TableInfo* table, std::string_view name);
+
+  Result<BoundCheck> BindCheck(TableInfo* table, const CheckInfo& check);
+  // Adds to the two lists. `own_keys` are the keys of a table being created.
+  Status BindConstraints(std::span<const ConstraintDef> definitions, TableInfo* table,
+                         const std::vector<LogicalCreateTable::Key>* own_keys,
+                         std::vector<CheckInfo>* checks,
+                         std::vector<ForeignKeyInfo>* foreign_keys);
+  Result<ForeignKeyInfo> BindForeignKey(const ConstraintDef& definition, std::string name,
+                                        TableInfo* table,
+                                        const std::vector<LogicalCreateTable::Key>* own_keys);
+  Status BindAlterConstraints(const AlterTableStmt* stmt, LogicalAlterTable* alter);
+
+  // Records what writing to a table takes: its CHECKs, and the tables its foreign
+  // keys make the statement read or change. `columns` are those an UPDATE sets.
+  enum class Write : uint8_t { kInsert, kUpdate, kDelete };
+  Status BindWriteRules(TableInfo* table, Write write,
+                        const std::vector<column_id_t>& columns = {});
+
   Result<std::unique_ptr<LogicalOp>> BindFrom(const TableRef* ref);
+
+  // The window functions met so far. `op` is there only while binding the parts of
+  // a query that may have them: its select list and ORDER BY.
+  struct Windows {
+    std::unique_ptr<LogicalWindow> op;
+    std::vector<std::string> window_forms;     // one for each of op->windows
+    std::vector<std::string> function_forms;   // one for each of op->functions
+    // Their column is only the function's number until the row's width is known.
+    std::vector<BoundColumnRef*> references;
+    bool inside = false;                       // binding one, which cannot hold another
+  };
 
   // Everything that belongs to one SELECT. Binding a query inside another swaps
   // in a fresh one, or the inner query's names, groups and aggregates would mix
@@ -117,6 +162,7 @@ class Binder {
     std::vector<std::string> aggregate_forms;
     std::vector<TypeId> group_key_types;
     bool in_aggregate_argument = false;
+    Windows windows;
   };
   void SwapState(QueryState* other);
 
@@ -202,6 +248,10 @@ class Binder {
   std::optional<column_id_t> OwnColumn(const Expr* expr, const TableInfo* table) const;
   Result<BoundExpr*> BindFunctionCall(const FunctionCallExpr* expr);
   Result<BoundExpr*> BindScalarFunction(const FunctionCallExpr* expr);
+  Result<BoundExpr*> BindWindowFunction(const FunctionCallExpr* expr);
+  Result<LogicalWindow::Function> DescribeWindowFunction(const FunctionCallExpr* expr);
+  // What COUNT, SUM and the rest are to compute, and the type of the answer.
+  Result<LogicalAggregate::Aggregate> DescribeAggregate(const FunctionCallExpr* expr);
 
   // Binds an inner SELECT in a FRESH scope, so its names resolve against its
   // own FROM clause rather than the outer query's. Restoring the outer scope
@@ -210,7 +260,11 @@ class Binder {
                                   const Expr* value, bool negated);
 
   // True when this expression contains an aggregate anywhere inside it.
-  [[nodiscard]] static bool ContainsAggregate(const Expr* expr);
+  enum class CallKind : uint8_t { kAggregate, kWindow };
+  [[nodiscard]] static bool Contains(const Expr* expr, CallKind kind);
+  [[nodiscard]] static bool ContainsAggregate(const Expr* expr) {
+    return Contains(expr, CallKind::kAggregate);
+  }
 
   // Is this expression one of the GROUP BY keys? Compared structurally via the
   // printed form, which is exact enough for the expressions SQL allows as keys
@@ -278,6 +332,8 @@ class Binder {
   std::vector<const CommonTable*> common_tables_;   // WITH entries in effect
   Correlation* correlation_ = nullptr;
   std::vector<Column> output_columns_;
+  std::map<std::pair<table_oid_t, Write>, std::vector<column_id_t>> rules_seen_;
+  std::map<std::pair<table_oid_t, Write>, bool> write_seen_;
 
   // Set while binding a query that groups. When non-null, a bare column
   // reference that is not a grouping key is an ERROR rather than a silent pick
@@ -294,6 +350,8 @@ class Binder {
   // binder rejects every aggregate over a non-grouped column, which is most of
   // them.
   bool in_aggregate_argument_ = false;
+  Windows windows_;
+  size_t view_depth_ = 0;   // how many views the query being bound is inside of
 };
 
 }  // namespace slate

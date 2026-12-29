@@ -22,8 +22,9 @@ namespace slate {
 
 enum class LogicalOpType : uint8_t {
   kGet, kIndexScan, kFilter, kProjection, kSort, kLimit, kDistinct, kAggregate, kJoin,
-  kDerived, kSetOp,
+  kDerived, kSetOp, kWindow,
   kInsert, kUpdate, kDelete, kCreateTable, kDropTable, kCreateIndex, kDropIndex, kAlterTable, kTransaction,
+  kCreateView, kDropView,
 };
 
 struct LogicalOp {
@@ -160,6 +161,35 @@ struct LogicalSort : LogicalOp {
   std::vector<SortKey> keys;
 };
 
+enum class WindowFunction : uint8_t {
+  kAggregate, kRowNumber, kRank, kDenseRank, kPercentRank, kCumeDist, kNtile,
+  kLag, kLead, kFirstValue, kLastValue, kNthValue,
+};
+const char* WindowFunctionName(WindowFunction function) noexcept;
+
+// Adds a column for each function to the rows it reads, and keeps their order.
+struct LogicalWindow : LogicalOp {
+  LogicalWindow() : LogicalOp(LogicalOpType::kWindow) {}
+
+  // A way of dividing and ordering the rows. Functions that agree share it.
+  struct Window {
+    std::vector<BoundExpr*> partition_by;
+    std::vector<LogicalSort::SortKey> order_by;
+  };
+  struct Function {
+    WindowFunction kind = WindowFunction::kAggregate;
+    LogicalAggregate::Aggregate aggregate{};   // for kAggregate
+    std::vector<BoundExpr*> arguments;
+    TypeId type = TypeId::kInvalid;
+    size_t window = 0;
+    WindowFrame frame;                         // its offsets are the two below
+    int64_t start_offset = 0;
+    int64_t end_offset = 0;
+  };
+  std::vector<Window> windows;
+  std::vector<Function> functions;
+};
+
 struct LogicalLimit : LogicalOp {
   LogicalLimit() : LogicalOp(LogicalOpType::kLimit) {}
   int64_t limit = -1;    // -1 means none
@@ -231,6 +261,9 @@ struct LogicalCreateTable : LogicalOp {
   // Per column, its DEFAULT or null. The executor works them out, once, and the
   // catalog keeps the results.
   std::vector<const BoundExpr*> defaults;
+  std::vector<CheckInfo> checks;
+  // One that refers to this very table has kInvalidTableOid for its target.
+  std::vector<ForeignKeyInfo> foreign_keys;
   bool already_exists = false;   // IF NOT EXISTS, and it does: nothing to do
 };
 
@@ -253,6 +286,24 @@ struct LogicalDropIndex : LogicalOp {
   std::string index;   // empty when IF EXISTS found nothing to drop
 };
 
+struct LogicalCreateView : LogicalOp {
+  LogicalCreateView() : LogicalOp(LogicalOpType::kCreateView) {}
+  std::string view;
+  std::string definition;
+  bool already_exists = false;
+};
+
+struct LogicalDropView : LogicalOp {
+  LogicalDropView() : LogicalOp(LogicalOpType::kDropView) {}
+  std::string view;   // empty when IF EXISTS found nothing to drop
+};
+
+// A CHECK, resolved against its table's columns.
+struct BoundCheck {
+  std::string name;
+  const BoundExpr* condition = nullptr;
+};
+
 struct LogicalAlterTable : LogicalOp {
   LogicalAlterTable() : LogicalOp(LogicalOpType::kAlterTable) {}
   TableInfo* table = nullptr;
@@ -261,6 +312,13 @@ struct LogicalAlterTable : LogicalOp {
   std::string new_name;                     // kRenameTable
   const BoundExpr* default_value = nullptr; // kAddColumn, may be null
   column_id_t dropped = 0;                  // kDropColumn
+
+  // All the table's constraints afterwards, and which of them are new: the rows
+  // already there have to meet those too.
+  std::vector<CheckInfo> checks;
+  std::vector<ForeignKeyInfo> foreign_keys;
+  std::vector<BoundCheck> new_checks;
+  size_t old_foreign_keys = 0;              // the rest of `foreign_keys` are new
 };
 
 struct LogicalTransaction : LogicalOp {

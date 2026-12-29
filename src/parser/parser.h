@@ -74,13 +74,24 @@ class Parser {
   Result<Statement*> ParseCreate();
   Result<Statement*> ParseDrop();
   Result<Statement*> ParseAlter(const Token& start);   // the word ALTER is consumed
-  Result<ColumnDef> ParseColumnDef();
+  // Appends any CHECK and REFERENCES that come with the column.
+  Result<ColumnDef> ParseColumnDef(std::vector<ConstraintDef>* constraints);
+  // From CHECK or FOREIGN on.
+  Result<ConstraintDef> ParseTableConstraint(std::string_view name);
+  Result<std::string_view> ParseCheck();
+  Status ParseReferences(ConstraintDef* constraint);
+  // CONSTRAINT name, or nothing.
+  Result<std::string_view> ParseConstraintName();
+  Result<Statement*> ParseCreateView(const Token& start);
+  // The SQL from one token to the last one consumed.
+  [[nodiscard]] std::string_view TextSince(const Token& first) const;
   Result<Statement*> ParseTransaction();
   Result<Statement*> ParseExplain();
 
   Result<TableRef*> ParseFromClause();
   Result<TableRef*> ParseTableRef();
   Result<TypeId> ParseTypeName(uint32_t* length);
+  Result<uint32_t> ParseSize(const char* context);
   // Consumes IF [NOT] EXISTS when it comes next. IF is not reserved, so a table
   // may still be called that.
   bool MatchIfExists(bool negated);
@@ -94,6 +105,11 @@ class Parser {
   // `min_bp` is the minimum binding power this call will consume. An operator
   // binding less tightly terminates the loop and is left for the caller.
   Result<Expr*> ParseExpr(int min_bp = 0);
+  // From BY on.
+  Result<std::span<OrderByItem>> ParseOrderBy();
+  // From the parenthesis after OVER on.
+  Result<WindowSpec*> ParseWindow();
+  Status ParseFrameBound(WindowFrame::Bound* bound, Expr** offset);
   Result<Expr*> ParsePrefix();
   Result<Expr*> ParseInfix(Expr* left, const Token& op, int right_bp);
 
