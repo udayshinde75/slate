@@ -14,6 +14,9 @@ target_include_directories(slate_common
   PUBLIC  ${PROJECT_SOURCE_DIR}/include
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR})   # internal headers, for sibling modules
 
+# The headers need C++20, so whatever links to Slate is compiled as C++20 too.
+target_compile_features(slate_common PUBLIC cxx_std_20)
+
 # Sanitizers are PUBLIC (they change linkage); warnings are PRIVATE so that
 # consumers -- including tests -- set their own warning policy.
 target_link_libraries(slate_common PUBLIC slate_sanitizers PRIVATE slate_warnings)

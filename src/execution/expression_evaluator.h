@@ -82,7 +82,7 @@ struct EvalContext {
   // plan, not in the input row. It needs an owner that outlives the returned
   // Value, and the caller is the only one who knows how long that is -- so the
   // caller supplies it. A deque, not a vector, because every Value borrows and
-  // reallocation would invalidate those views (see BUG-multirow-varchar.md).
+  // reallocation would invalidate those views (see docs/history/BUG-multirow-varchar.md).
   std::deque<std::string>* string_arena = nullptr;
 
   SubquerySource* subqueries = nullptr;

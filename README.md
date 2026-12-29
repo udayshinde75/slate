@@ -4,7 +4,8 @@ A relational database engine built from scratch in C++20 — storage engine, B+ 
 ACID transactions, ARIES recovery, and a SQL front end.
 
 Runs on Linux and macOS. [docs/COMPLETENESS.md](docs/COMPLETENESS.md) is the current status: what is
-supported, how it is tested, and what is missing.
+supported, how it is tested, and what is missing. [CHANGELOG.md](CHANGELOG.md) lists what changed in
+each version.
 
 ## Try it
 
@@ -49,6 +50,13 @@ auto result = connection->Execute("SELECT name FROM customers WHERE id = ?",
                                   {slate::Value::Integer(1)});
 ```
 
+In your own CMake project:
+
+```cmake
+add_subdirectory(slate)
+target_link_libraries(my_program PRIVATE slate::slate)
+```
+
 A database can be open once at a time; a second attempt, from this program or another, is refused.
 To work from several threads, give each its own connection.
 
@@ -86,7 +94,6 @@ Presets: `debug` (assertions and expensive invariants), `relwithdebinfo` (profil
 | Key codec | `src/index/key_codec.h` | Order-preserving byte encoding: `memcmp` order == SQL order, so composite/mixed-direction/NULL-placement keys need no type-aware comparison |
 | WAL | `src/recovery/log_manager.h` | LSN == byte offset, double-buffered, group commit, `prev_lsn` undo chains; the buffer pool's write-ahead rule is now enforced against it |
 | B+ tree | `src/index/b_plus_tree.h` | Split with 90/10 rightmost heuristic, borrow/merge on delete, leaf sibling chain, range scans, full structural `Validate()` |
-
 | Transactions | `src/concurrency/` | Table-level two-phase locking with deadlock detection; rollback writes the same log records recovery does |
 | Recovery | `src/recovery/recovery_manager.h` | ARIES: analysis, redo, undo, run on every unclean open |
 | SQL | `src/parser/`, `src/planner/` | Pratt parser, binder, cost-based choice of index and join method |
@@ -109,17 +116,19 @@ schema declared here, in this process, and now discarded.
 
 $ catalog_demo read /tmp/demo.slate
 tables discovered in the file:
-  employees        oid=100  first_page=5    (id BIGINT NOT NULL, name VARCHAR(128) NOT NULL,
+  employees        oid=100  first_page=7    (id BIGINT NOT NULL, name VARCHAR(128) NOT NULL,
                                              department VARCHAR(64), salary DOUBLE, hired DATE NOT NULL)
   slate_columns    oid=2    first_page=3    (table_oid INTEGER NOT NULL, ordinal INTEGER NOT NULL, ...)
+  slate_constraints oid=4    first_page=5    (table_oid INTEGER NOT NULL, name VARCHAR NOT NULL, ...)
   slate_indexes    oid=3    first_page=4    (index_oid INTEGER NOT NULL, table_oid INTEGER NOT NULL, ...)
   slate_tables     oid=1    first_page=2    (table_oid INTEGER NOT NULL, name VARCHAR NOT NULL, ...)
+  slate_views      oid=5    first_page=6    (view_oid INTEGER NOT NULL, name VARCHAR NOT NULL, ...)
 
 rows in 'employees', decoded using the recovered schema:
-  (1, Ada Lovelace, Research, 185000.000000, 19000)
-  (2, Grace Hopper, Compilers, 192500.000000, 18250)
-  (3, Edgar Codd, Databases, 178000.000000, 17800)
-  (4, Jim Gray, Transactions, 205000.000000, 18900)
+  (1, Ada Lovelace, Research, 185000, 2022-01-08)
+  (2, Grace Hopper, Compilers, 192500, 2019-12-20)
+  (3, Edgar Codd, Databases, 178000, 2018-09-26)
+  (4, Jim Gray, Transactions, 205000, 2021-09-30)
 ```
 
 `slate_tables` contains a row for `slate_tables`. That self-reference is what makes a single header
@@ -208,7 +217,7 @@ Page 1 is a destroyed header slot; the database still opens from its mirror.
 
 **An fsync failure is fatal and must never be retried.** Linux reports the error once and may then
 mark the page clean, so a retry can "succeed" while the data is gone -- the PostgreSQL fsyncgate
-behaviour. The only safe response is to poison the database. See `file_handle_linux.cpp`.
+behaviour. The only safe response is to poison the database. See `file_handle_posix.cpp`.
 
 **A short read is corruption, not an edge case.** `ReadAt` returns `kCorruption` rather than
 succeeding with a partially-filled buffer. Silently accepting short reads is how a truncated file
@@ -217,14 +226,19 @@ becomes wrong query results instead of a loud failure.
 ## Layout
 
 ```
-include/slate/   public API surface — literally what an embedder can see
+include/slate/   status, value and configuration types
+src/api/         the public API: Database and Connection
 src/common/      no dependencies
 src/storage/     disk, page and table primitives
 src/             buffer, index, recovery, concurrency, catalog, parser, planner, execution, engine, api
 tests/unit/      mirrors src/ one-to-one
 cmake/           warning and sanitizer policy as INTERFACE targets
-docs/design/     the architecture documents
+docs/design/     the original plan; docs/adr/ holds the decisions, docs/history/ old notes
 ```
 
 Module dependency rules are enforced by the compiler: warnings and internal headers are linked
 `PRIVATE`, so a module physically cannot reach through another module's dependencies.
+
+## Licence
+
+[MIT](LICENSE).
