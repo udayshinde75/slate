@@ -1,9 +1,8 @@
 // RAII wrapper over a file, with positional I/O and a durability contract.
 //
-// One implementation, file_handle_linux.cpp, and it is the one every test runs
-// against. A port to another platform adds a translation unit here and changes
-// nothing above: this is the only file in the engine that knows what a syscall
-// is. See docs/adr/0005-linux-only.md.
+// One implementation, file_handle_posix.cpp, for Linux and macOS alike, so every
+// test runs against the code that ships. This is the only file in the engine
+// that knows what a syscall is. See docs/adr/0007-posix-both-platforms.md.
 #pragma once
 
 #include <slate/config.h>

@@ -68,3 +68,9 @@ slate_add_test(deadlock_test     unit/concurrency/deadlock_test.cpp)
 slate_add_test(txn_manager_test  unit/concurrency/transaction_manager_test.cpp)
 slate_add_test(isolation_test    unit/concurrency/isolation_test.cpp)
 slate_add_test(b_plus_tree_test  unit/index/b_plus_tree_test.cpp)
+
+if(SLATE_BUILD_TOOLS)
+  add_test(NAME slate_cli_version COMMAND slate-cli --version)
+  set_tests_properties(slate_cli_version PROPERTIES
+    PASS_REGULAR_EXPRESSION "^slate ${PROJECT_VERSION}\n$")
+endif()

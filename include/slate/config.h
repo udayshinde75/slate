@@ -7,7 +7,8 @@
 
 namespace slate {
 
-inline constexpr int kVersionMajor = 0;
+// The one place the version is written: CMakeLists.txt reads it from here.
+inline constexpr int kVersionMajor = 1;
 inline constexpr int kVersionMinor = 1;
 inline constexpr int kVersionPatch = 0;
 

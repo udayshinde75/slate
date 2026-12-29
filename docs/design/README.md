@@ -8,6 +8,10 @@ This document set is the complete architecture and development plan for a from-s
 production-grade relational database engine: storage, indexing, transactions, recovery, and a
 full SQL front end.
 
+**This is the plan, written before the code.** Parts of it were built differently or not at all: there
+is no MVCC, for example, and no server. For what Slate does today, see
+[COMPLETENESS.md](../COMPLETENESS.md).
+
 ---
 
 ## The one-paragraph summary

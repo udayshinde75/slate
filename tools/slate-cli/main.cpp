@@ -177,8 +177,12 @@ Status RunDotCommand(const std::string& line, Connection* connection, std::ostre
 }
 
 int Main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--version") {
+    std::printf("slate %d.%d.%d\n", kVersionMajor, kVersionMinor, kVersionPatch);
+    return 0;
+  }
   if (argc < 2 || argv[1][0] == '-') {   // an option is not a file to create
-    std::fprintf(stderr, "usage: slate-cli <database-path>\n");
+    std::fprintf(stderr, "usage: slate-cli <database-path>\n       slate-cli --version\n");
     return 2;
   }
 
