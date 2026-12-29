@@ -9,6 +9,14 @@
 // Locks are long-duration and deadlock-detected; latches are short-duration and
 // deadlock-avoided by ordering. The distinction is load-bearing, so the queue's
 // own mutex is named `latch` and never `lock`.
+//
+// SHARED TABLE LOCKS usually skip the queue. Every statement takes one, on the
+// catalog at least, and when all of them met at one mutex, connections that only
+// read spent their time waiting for each other. While nobody wants anything
+// stronger, a shared lock is a transaction id written into one of the table's
+// reader slots. Whoever does want something stronger first moves those ids into
+// the queue, so everything there -- fairness, upgrades, deadlock detection --
+// sees all the holders and needs to know nothing about slots.
 #pragma once
 
 #include <slate/config.h>
@@ -16,6 +24,8 @@
 
 #include "transaction.h"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <list>
@@ -27,6 +37,7 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <vector>
 #include <unordered_map>
 
 namespace slate {
@@ -94,6 +105,13 @@ class LockManager {
   [[nodiscard]] size_t waiter_count() const;
 
  private:
+  // Apart, so that readers on different threads do not share a cache line: 128
+  // bytes on Apple silicon.
+  struct alignas(128) ReaderSlot {
+    std::atomic<txn_id_t> txn{kInvalidTxnId};
+  };
+  using ReaderSlots = std::array<ReaderSlot, 32>;
+
   struct LockRequest {
     txn_id_t txn_id;
     LockMode mode;
@@ -109,6 +127,25 @@ class LockManager {
     // resources, so the second is rejected outright rather than left to the
     // detector.
     txn_id_t upgrading = kInvalidTxnId;
+
+    // Tables only; null for a row.
+    //
+    // A reader writes its id into a slot and THEN looks at `strong`; a writer
+    // sets `strong` and THEN reads the slots. With both sequentially consistent
+    // at least one of them sees the other, so a writer never misses a reader.
+    // True exactly while something stronger than S is in `requests`. Whoever
+    // raises it moves the readers; an id that shows up in a slot after that is
+    // on its way out again.
+    std::atomic<bool> strong{false};
+    std::unique_ptr<ReaderSlots> readers;
+  };
+
+  // In a chain per hash bucket. Never removed while the manager lives, so that
+  // finding a table's queue takes no lock.
+  struct TableEntry {
+    table_oid_t table;
+    LockQueue queue;
+    TableEntry* next;
   };
 
   LockQueue* GetTableQueue(table_oid_t table);
@@ -123,10 +160,21 @@ class LockManager {
   // compatible with every granted lock and with everything queued ahead of it.
   static bool CanGrant(const LockQueue& queue, const std::list<LockRequest>::iterator& self);
 
+  // A shared lock without the queue. Null when it has to go through the queue
+  // after all: someone wants more than S, or every slot tried was taken.
+  static std::atomic<txn_id_t>* TryShareWithoutQueue(txn_id_t txn, LockQueue* queue);
+  // Gives up a table lock, whether it still is in its slot or in the queue.
+  Status ReleaseTable(Transaction* txn, table_oid_t table, std::atomic<txn_id_t>* slot);
+
+  // Preconditions: queue->latch held.
+  static void MoveReadersToQueue(LockQueue* queue);
+  static void UpdateStrong(LockQueue* queue);
+
   std::chrono::milliseconds timeout_;
 
-  mutable std::shared_mutex table_map_latch_;
-  std::unordered_map<table_oid_t, std::unique_ptr<LockQueue>> table_queues_;
+  std::array<std::atomic<TableEntry*>, 256> table_buckets_{};
+  mutable std::mutex table_entries_latch_;               // held to add one
+  std::vector<std::unique_ptr<TableEntry>> table_entries_;
 
   mutable std::shared_mutex row_map_latch_;
   std::unordered_map<RID, std::unique_ptr<LockQueue>, RidHash> row_queues_;
@@ -138,9 +186,10 @@ class LockManager {
 
   std::atomic<size_t> waiters_{0};
 
-  // Active transactions, so the detector can abort by id.
+  // Transactions waiting for a lock, so the detector can abort one by id. Only a
+  // waiting transaction can be part of a deadlock.
   mutable std::mutex registry_latch_;
-  std::unordered_map<txn_id_t, Transaction*> active_txns_;
+  std::unordered_map<txn_id_t, Transaction*> waiting_txns_;
 
   std::jthread detector_;
   std::atomic<uint64_t> deadlocks_broken_{0};

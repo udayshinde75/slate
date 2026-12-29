@@ -13,17 +13,16 @@ Status TxnLockAdapter::LockTableForScan() {
   // READ UNCOMMITTED reads through anything by definition.
   if (txn_->isolation() == IsolationLevel::kReadUncommitted) return Status::Ok();
 
-  const auto held = txn_->table_locks();
-  auto it = held.find(table_);
+  const auto held = txn_->table_lock(table_);
   // Already holding something that covers a full read.
-  if (it != held.end() && (it->second == LockMode::kShared ||
-                           it->second == LockMode::kSharedIntentionExclusive ||
-                           it->second == LockMode::kExclusive)) {
+  if (held.has_value() && (held->mode == LockMode::kShared ||
+                           held->mode == LockMode::kSharedIntentionExclusive ||
+                           held->mode == LockMode::kExclusive)) {
     return Status::Ok();
   }
   // A scanner that already writes needs SIX, not S: it holds IX for its own
   // writes and requesting S would be neither an upgrade nor compatible.
-  const LockMode mode = (it != held.end() && it->second == LockMode::kIntentionExclusive)
+  const LockMode mode = (held.has_value() && held->mode == LockMode::kIntentionExclusive)
                             ? LockMode::kSharedIntentionExclusive
                             : LockMode::kShared;
   return locks_->LockTable(txn_, mode, table_);

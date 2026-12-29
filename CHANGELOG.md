@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Reading no longer writes to the log.** Every `SELECT` used to add two records, 132 bytes, and wake
+  the thread that writes them to disk.
+- **Reading by key is faster**: about 2.1 times on one connection and 3.8 times on four (Apple M2).
+  Statements that only read a table no longer queue up to lock it.
+
+The file format is unchanged.
+
 ## 1.1.0
 
 **Database files are upgraded the first time this version opens them.** The file format is now

@@ -192,7 +192,7 @@ Status Connection::UndoTo(Transaction* txn, const Savepoint& savepoint) {
 }
 
 Status Connection::AbortTransaction(Transaction* txn) {
-  const Status undone = UndoTo(txn, Savepoint{txn->begin_lsn(), 0, 0, 0});
+  const Status undone = UndoTo(txn, Savepoint{kInvalidLsn, 0, 0, 0});
   ddl_ = {};
   SLATE_RETURN_IF_ERROR(undone);
   const Status aborted = transactions_->Abort(txn);
@@ -201,9 +201,8 @@ Status Connection::AbortTransaction(Transaction* txn) {
 }
 
 Status Connection::LockTable(Transaction* txn, LockMode mode, table_oid_t table) {
-  const auto held = txn->table_locks();
-  const auto it = held.find(table);
-  if (it != held.end() && (it->second == mode || it->second == LockMode::kExclusive)) {
+  const auto held = txn->table_lock(table);
+  if (held.has_value() && (held->mode == mode || held->mode == LockMode::kExclusive)) {
     return Status::Ok();
   }
   return locks_->LockTable(txn, mode, table);

@@ -859,5 +859,64 @@ TEST_F(SqlCorrectnessTest, TheLogDoesNotGrowForever) {
   EXPECT_EQ(Run("SELECT v FROM t WHERE id = 2001"), "after");
 }
 
+TEST_F(SqlCorrectnessTest, ReadingDoesNotWriteToTheLog) {
+  Ok("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+  Ok("INSERT INTO t VALUES (1, 10), (2, 20)");
+  const auto log_size = [&] {
+    // The log is written behind the scenes; closing would empty it, so wait.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return fs::file_size(dir_ / "s.slate.wal");
+  };
+  const uint64_t before = log_size();
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_EQ(Run("SELECT v FROM t WHERE id = 2"), "20");
+    ASSERT_EQ(Run("SELECT SUM(v) FROM t"), "30");
+  }
+  Ok("BEGIN");
+  ASSERT_EQ(Run("SELECT COUNT(*) FROM t"), "2");
+  Ok("COMMIT");
+  EXPECT_EQ(log_size(), before);
+}
+
+// Money moves between accounts while others add it all up. A sum that is ever
+// off means a reader was let in beside a writer.
+TEST_F(SqlCorrectnessTest, ConcurrentReadersSeeOnlyWholeTransactions) {
+  Ok("CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER)");
+  Ok("CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER)");
+  Ok("INSERT INTO a VALUES (1, 500), (2, 500)");
+  Ok("INSERT INTO b VALUES (1, 500), (2, 500)");
+
+  std::atomic<int> wrong{0}, moved{0}, unexpected{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+      auto connection = database_->Connect().value();
+      for (int i = 0; i < 30; ++i) {
+        if (t % 4 != 0) {   // a reader
+          auto sum = connection->Execute(
+              "SELECT (SELECT SUM(v) FROM a) + (SELECT SUM(v) FROM b)");
+          // It may lose a deadlock against a writer, but nothing else.
+          if (!sum.ok()) unexpected += sum.status().code() != StatusCode::kDeadlock;
+          else if (sum.value().rows[0].values[0].ToString() != "2000") ++wrong;
+          continue;
+        }
+        // The two writers take the tables in opposite orders, so they deadlock
+        // now and then, with each other or with a reader. The loser is rolled back
+        // whole, which is fine.
+        const std::string from = t == 0 ? "a" : "b", to = t == 0 ? "b" : "a";
+        if (!connection->Execute("BEGIN").ok()) ++unexpected;
+        const bool ok = connection->Execute("UPDATE " + from + " SET v = v - 1 WHERE id = 1").ok() &&
+                        connection->Execute("UPDATE " + to + " SET v = v + 1 WHERE id = 2").ok();
+        if (ok && connection->Execute("COMMIT").ok()) ++moved;
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(wrong, 0);
+  EXPECT_EQ(unexpected, 0);
+  EXPECT_GT(moved, 0);
+  EXPECT_EQ(Run("SELECT (SELECT SUM(v) FROM a) + (SELECT SUM(v) FROM b)"), "2000");
+}
+
 }  // namespace
 }  // namespace slate

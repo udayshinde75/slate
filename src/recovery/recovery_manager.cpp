@@ -387,10 +387,11 @@ Result<UndoStats> RecoveryManager::Undo(const AnalysisResult& analysis) {
     }
 
     if (!IsUndoable(record.type)) {
-      // BEGIN, and anything redo-only. Nothing to reverse; keep walking.
+      // Anything redo-only, and the BEGIN that 1.1 and earlier wrote for every
+      // transaction. Nothing to reverse; keep walking.
       if (record.prev_lsn != kInvalidLsn) {
         pending.push(record.prev_lsn);
-      } else if (record.type == LogRecordType::kBegin) {
+      } else {
         LogRecord end = LogRecord::TxnEnd(record.txn_id, record.lsn);
         SLATE_RETURN_IF_ERROR(log_->Append(end).status());
         ++stats.transactions_ended;
@@ -410,7 +411,13 @@ Result<UndoStats> RecoveryManager::Undo(const AnalysisResult& analysis) {
                                      record.prev_lsn, {});
       SLATE_ASSIGN_OR_RETURN(chain_head[record.txn_id], log_->Append(clr));
       ++stats.clrs_written;
-      if (record.prev_lsn != kInvalidLsn) pending.push(record.prev_lsn);
+      if (record.prev_lsn != kInvalidLsn) {
+        pending.push(record.prev_lsn);
+      } else {
+        LogRecord end = LogRecord::TxnEnd(record.txn_id, chain_head[record.txn_id]);
+        SLATE_RETURN_IF_ERROR(log_->Append(end).status());
+        ++stats.transactions_ended;
+      }
       continue;
     }
 

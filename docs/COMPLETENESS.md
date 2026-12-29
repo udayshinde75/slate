@@ -1,6 +1,6 @@
 # What works, what does not
 
-As of version 1.1.0. What changed between versions is in [CHANGELOG.md](../CHANGELOG.md).
+As of version 1.1.0 and the unreleased changes after it. What changed between versions is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Supported
 
@@ -42,7 +42,10 @@ As of version 1.1.0. What changed between versions is in [CHANGELOG.md](../CHANG
 - The log of a killed process, cut at many points and recovered each time, with every index compared
   to its table.
 
-The scripts for the last two are in `scripts/checks/`.
+- Every order in which the steps of taking and giving up a shared table lock can happen, tried on a
+  model of that code.
+
+The scripts for the last three are in `scripts/checks/`.
 
 ## Not supported
 
@@ -56,8 +59,10 @@ windows.
 
 ## Known limits
 
-- **More threads are not faster.** Writers to one table take turns. The B+ tree alone, measured with
-  `btree_concurrency_bench`, is slower with 8 threads than with 1; why is not yet known.
+- **More threads help little.** Writers to one table take turns. Connections that read by key together
+  manage at most about 1.8 times what one does (4 threads, Apple M2), and less with 8. The B+ tree
+  alone, measured with `btree_concurrency_bench`, is slower with 8 threads than with 1: every lookup
+  locks the same few pages above the leaves, in the page cache and again to read them.
 - **A crash can waste space.** Pages that were free, or being freed, are forgotten rather than reused.
   No data is affected.
 - **The log is emptied only when no transaction is open** and it has passed 64 MB. If transactions

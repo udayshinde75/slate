@@ -7,9 +7,13 @@
 #include "../storage/table/table_heap.h"
 #include "../storage/tuple/tuple.h"
 
+#include <atomic>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace slate {
 
@@ -86,16 +90,35 @@ class Transaction {
   // log chain.
   [[nodiscard]] TxnContext& context() noexcept { return context_; }
 
-  // The BEGIN record, which is where a full rollback stops reading the log.
+  // Where the log ended when the transaction began. Everything it logs comes
+  // later, so a rollback need not read further back than this.
   [[nodiscard]] lsn_t begin_lsn() const noexcept { return begin_lsn_; }
   void set_begin_lsn(lsn_t lsn) noexcept { begin_lsn_ = lsn; }
-  // True once anything has been logged past BEGIN.
-  [[nodiscard]] bool has_changes() const noexcept { return context_.prev_lsn != begin_lsn_; }
+  // True once anything has been logged. A transaction that only read never is.
+  [[nodiscard]] bool has_changes() const noexcept { return context_.prev_lsn != kInvalidLsn; }
 
   // Locks held, for release at commit or abort.
-  void RecordTableLock(table_oid_t table, LockMode mode) {
+  //
+  // `slot` is where the lock manager noted a shared lock it granted without
+  // queueing, or null; see LockManager::LockQueue.
+  struct TableLock {
+    LockMode mode;
+    std::atomic<txn_id_t>* slot = nullptr;
+  };
+  void RecordTableLock(table_oid_t table, LockMode mode,
+                       std::atomic<txn_id_t>* slot = nullptr) {
     std::lock_guard lock(latch_);
-    table_locks_[table] = mode;
+    table_locks_[table] = TableLock{mode, slot};
+  }
+  [[nodiscard]] std::optional<TableLock> table_lock(table_oid_t table) const {
+    std::lock_guard lock(latch_);
+    const auto it = table_locks_.find(table);
+    return it == table_locks_.end() ? std::nullopt : std::optional{it->second};
+  }
+  // Every table lock, which the transaction then no longer has on record.
+  [[nodiscard]] std::unordered_map<table_oid_t, TableLock> TakeTableLocks() {
+    std::lock_guard lock(latch_);
+    return std::exchange(table_locks_, {});
   }
   void ForgetTableLock(table_oid_t table) {
     std::lock_guard lock(latch_);
@@ -111,7 +134,9 @@ class Transaction {
   }
   [[nodiscard]] std::unordered_map<table_oid_t, LockMode> table_locks() const {
     std::lock_guard lock(latch_);
-    return table_locks_;
+    std::unordered_map<table_oid_t, LockMode> modes;
+    for (const auto& [table, held] : table_locks_) modes.emplace(table, held.mode);
+    return modes;
   }
   [[nodiscard]] std::unordered_map<RID, LockMode, RidHash> row_locks() const {
     std::lock_guard lock(latch_);
@@ -127,7 +152,7 @@ class Transaction {
   AbortReason abort_reason_ = AbortReason::kNone;
   TxnContext context_{};
   lsn_t begin_lsn_ = kInvalidLsn;
-  std::unordered_map<table_oid_t, LockMode> table_locks_;
+  std::unordered_map<table_oid_t, TableLock> table_locks_;
   std::unordered_map<RID, LockMode, RidHash> row_locks_;
 };
 
