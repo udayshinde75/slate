@@ -918,5 +918,75 @@ TEST_F(SqlCorrectnessTest, ConcurrentReadersSeeOnlyWholeTransactions) {
   EXPECT_EQ(Run("SELECT (SELECT SUM(v) FROM a) + (SELECT SUM(v) FROM b)"), "2000");
 }
 
+// Looking a table up takes no lock of its own, so this rests on what a statement
+// locks first. If that ever let a reader in beside DDL, TSan would say so here,
+// and most likely the answers would too.
+TEST_F(SqlCorrectnessTest, ConcurrentReadersWhileTheCatalogChanges) {
+  Ok("CREATE TABLE kept (id INTEGER PRIMARY KEY, v INTEGER)");
+  Ok("INSERT INTO kept VALUES (1, 10), (2, 20), (3, 30)");
+  Ok("CREATE VIEW big AS SELECT id FROM kept WHERE v > 15");
+
+  std::atomic<int> wrong{0}, changed{0};
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 2; ++t) {
+    threads.emplace_back([&, t] {
+      auto connection = database_->Connect().value();
+      const std::string n = std::to_string(t);
+      const auto run = [&](const std::string& sql) {
+        const auto result = connection->Execute(sql);
+        // Losing a deadlock, or to another upgrade, is the only excuse.
+        if (!result.ok() && result.status().code() != StatusCode::kDeadlock &&
+            result.status().code() != StatusCode::kTxnAborted) {
+          ++wrong;
+          ADD_FAILURE() << sql << ": " << result.status().ToString();
+        }
+        if (result.ok()) ++changed;
+        return result.ok();
+      };
+      const auto must = [&](const std::string& sql) {
+        for (int tries = 0; !run(sql) && tries < 50; ++tries) {
+        }
+      };
+      for (int i = 0; i < 12; ++i) {
+        must("CREATE TABLE t" + n + " (id INTEGER PRIMARY KEY, v INTEGER)");
+        must("INSERT INTO t" + n + " VALUES (1, 1), (2, 2)");
+        must("CREATE INDEX i" + n + " ON t" + n + " (v)");
+        must("CREATE VIEW w" + n + " AS SELECT id FROM t" + n);
+        must("DROP VIEW w" + n);
+        must("ALTER TABLE t" + n + " RENAME COLUMN v TO x");
+        // Rolling back reloads the whole catalog, readers' tables included.
+        if (run("BEGIN") && run("SELECT COUNT(*) FROM kept") && run("DROP TABLE t" + n) &&
+            run("CREATE TABLE u" + n + " (id INTEGER)")) {
+          (void)run("ROLLBACK");
+        }
+        must("DROP TABLE t" + n);
+      }
+    });
+  }
+  for (int t = 0; t < 6; ++t) {
+    threads.emplace_back([&, t] {
+      auto connection = database_->Connect().value();
+      while (!stop) {
+        const auto sum = connection->Execute(t % 2 == 0 ? "SELECT SUM(v) FROM kept"
+                                                        : "SELECT SUM(id) FROM big");
+        if (sum.ok()) {
+          if (sum.value().rows[0].values[0].ToString() != (t % 2 == 0 ? "60" : "5")) ++wrong;
+        } else if (sum.status().code() != StatusCode::kDeadlock) {
+          ++wrong;
+        }
+      }
+    });
+  }
+  threads[0].join();
+  threads[1].join();
+  stop = true;
+  for (size_t t = 2; t < threads.size(); ++t) threads[t].join();
+  EXPECT_EQ(wrong, 0);
+  EXPECT_GT(changed, 100);
+  EXPECT_EQ(Run("SELECT name FROM slate_tables WHERE table_oid >= 100"), "kept");
+  EXPECT_EQ(Run("SELECT COUNT(*) FROM slate_views"), "1");
+}
+
 }  // namespace
 }  // namespace slate

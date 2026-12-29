@@ -11,6 +11,8 @@
 - **Index lookups no longer get slower with more threads.** Eight threads used to manage 0.4 times
   what one did, and now manage 3.5 times. Reading many rows on eight connections is about twice as
   fast.
+- **Finding a table, view or index takes no lock of its own.** Every statement locks the whole catalog
+  first anyway. Reading by key on eight connections is about 1.4 times as fast for it.
 
 ### Fixed
 
