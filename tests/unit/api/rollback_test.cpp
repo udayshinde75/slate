@@ -889,5 +889,53 @@ TEST_F(RollbackTest, CrashesAroundLogTrimmingLoseNothing) {
   }
 }
 
+// A page that is full, a few of its rows deleted, their space taken by many small
+// ones: undoing the small ones left their slots behind, and the deleted rows no
+// longer fitted. The rollback failed, and so did recovery, on every open.
+TEST_F(RollbackTest, DeletedRowsFindRoomAgain) {
+  Ok("CREATE TABLE other (id INTEGER)");
+  for (int rows = 20; rows < 28; ++rows) {   // one of these fills the page
+    const std::string table = "t" + std::to_string(rows);
+    std::string large = "INSERT INTO " + table + " VALUES ";
+    for (int i = 0; i < rows; ++i) {
+      large += (i > 0 ? ", (" : "(") + std::to_string(i) + ", '" + std::string(300, 'x') + "')";
+    }
+    std::string small = "INSERT INTO " + table + " VALUES ";
+    for (int i = 0; i < 200; ++i) small += (i > 0 ? ", (" : "(") + std::to_string(100 + i) + ", 's')";
+    Ok("CREATE TABLE " + table + " (id INTEGER, s VARCHAR(400))");
+    Ok(large);
+    const std::string before = Rows("SELECT id, s FROM " + table + " ORDER BY id");
+
+    Ok("BEGIN");
+    Ok("DELETE FROM " + table + " WHERE id < 3");
+    Ok(small);
+    Ok("ROLLBACK");
+    EXPECT_EQ(Rows("SELECT id, s FROM " + table + " ORDER BY id"), before) << rows;
+
+    // The same, left for recovery to undo.
+    Shut();
+    const pid_t child = ::fork();
+    if (child == 0) {
+      auto database = Database::Open(dir_ / "r.slate", Options());
+      if (!database.ok()) ::_exit(20);
+      auto c = database.value()->Connect().value();
+      if (!c->Execute("BEGIN").ok() ||
+          !c->Execute("DELETE FROM " + table + " WHERE id < 3").ok() || !c->Execute(small).ok()) {
+        ::_exit(21);
+      }
+      // Another transaction's commit makes the log so far durable.
+      auto other = database.value()->Connect().value();
+      if (!other->Execute("INSERT INTO other VALUES (1)").ok()) ::_exit(22);
+      ::raise(SIGKILL);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFSIGNALED(status)) << "exit " << WEXITSTATUS(status);
+    Open();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(Rows("SELECT id, s FROM " + table + " ORDER BY id"), before) << rows;
+  }
+}
+
 }  // namespace
 }  // namespace slate

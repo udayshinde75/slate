@@ -350,6 +350,22 @@ Status SlottedPage::ReachSlot(slot_id_t slot) {
   return Status::Ok();
 }
 
+// Forgets the slots at the end of the directory that hold nothing, down to `keep`.
+//
+// Undoing an insert leaves its slot behind. A transaction that deletes a row and
+// then inserts many small ones into its space would so take away the room the row
+// needs to come back. Those slots were not there when it last fitted, and nothing
+// refers to them: whatever did was undone before.
+void SlottedPage::DropDeadTail(uint16_t keep) {
+  uint16_t count = slot_count();
+  while (count > keep) {
+    const SlotState last = State(static_cast<slot_id_t>(count - 1));
+    if (last != SlotState::kEmpty && last != SlotState::kTombstone) break;
+    --count;
+  }
+  set_slot_count(count);
+}
+
 Status SlottedPage::RedoPlaceAt(slot_id_t slot, std::span<const std::byte> payload) {
   if (payload.size() > kSlotLengthMask) return Status::OutOfRange("payload too large for a slot");
   const auto len = static_cast<uint16_t>(payload.size());
@@ -368,6 +384,7 @@ Status SlottedPage::RedoPlaceAt(slot_id_t slot, std::span<const std::byte> paylo
     return Status::Ok();
   }
 
+  if (ContiguousFreeSpace() < len) DropDeadTail(static_cast<uint16_t>(slot + 1));
   if (ContiguousFreeSpace() < len) {
     // The slot's old extent counts as free, as it does in Update(): otherwise a
     // row that grew on a nearly full page would fit when it was written and not
