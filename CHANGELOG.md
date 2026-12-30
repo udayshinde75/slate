@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A `ROLLBACK` could fail, and the database could then not be opened again**, with the error
+  `no room to redo a payload`. It took a transaction that deleted or shortened rows on a full page,
+  put many small rows in their place, and was then rolled back or cut short by a crash. Every version
+  so far has this. Nothing is lost: keep the database file and the `.wal` file next to it, and this
+  version opens them.
+- **All connections could stop for good** when one planned a query on a table that another was changing.
+  It took a row that had grown, moved to another page and later moved back. This was seen on macOS, and
+  depends on how the system hands out locks. Versions 1.1.0 and 1.2.0 have this.
+
 ## 1.2.0
 
 **Upgrade if you use 1.1.0 or 1.0.** Both can lose data or refuse to open a database:
