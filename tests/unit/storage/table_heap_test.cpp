@@ -3,6 +3,9 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <random>
@@ -429,6 +432,54 @@ TEST_F(TableHeapTest, RejectsTuplesTooLargeForAPage) {
   auto rid = heap_->InsertTuple(Row(1, enormous));
   ASSERT_FALSE(rid.ok());
   EXPECT_EQ(rid.status().code(), StatusCode::kOutOfRange);
+}
+
+// A row that moved to another page and later back, so that its forward pointer and
+// the row itself share a page. Reading it latched that page twice, and with a
+// writer waiting in between neither could go on, for good.
+TEST_F(TableHeapTest, ConcurrentWriterAndAScanOfARowForwardedWithinItsPage) {
+  const page_id_t page_id = heap_->InsertTuple(Row(1, "stays")).value().page_id;
+  {
+    Tuple moved = Row(2, "moved");
+    TupleHeader header = moved.header();
+    header.flags |= kFlagForwardTarget;
+    moved.SetHeader(header);
+    auto guard = pool_->FetchPageWrite(page_id).value();
+    SlottedPage page{guard.mutable_data()};
+    const slot_id_t from = page.Insert(moved.bytes()).value();
+    const slot_id_t to = page.Insert(moved.bytes()).value();
+    ASSERT_TRUE(page.SetForward(from, RID{page_id, to}).ok());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> scans{0}, wrong{0};
+  std::thread writer([&] {
+    while (!stop) (void)pool_->FetchPageWrite(page_id);
+  });
+  std::thread reader([&] {
+    while (!stop) {
+      int rows = 0;
+      for (auto it = heap_->Begin(); it != heap_->End(); ++it) ++rows;
+      if (rows != 2) ++wrong;
+      ++scans;
+    }
+  });
+  int before = -1;
+  for (int i = 0; i < 10 && scans < 20000; ++i) {
+    before = scans;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    for (int wait = 0; wait < 100 && scans == before; ++wait) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (scans == before) {
+      std::fprintf(stderr, "the scan and the writer wait for each other\n");
+      std::abort();   // neither thread can be joined
+    }
+  }
+  stop = true;
+  writer.join();
+  reader.join();
+  EXPECT_EQ(wrong, 0);
 }
 
 }  // namespace
