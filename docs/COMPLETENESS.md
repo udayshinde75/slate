@@ -1,6 +1,6 @@
 # What works, what does not
 
-As of version 1.2.0. What changed between versions is in [CHANGELOG.md](../CHANGELOG.md).
+As of version 1.2.1. What changed between versions is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Supported
 

@@ -10,7 +10,7 @@ namespace slate {
 // The one place the version is written: CMakeLists.txt reads it from here.
 inline constexpr int kVersionMajor = 1;
 inline constexpr int kVersionMinor = 2;
-inline constexpr int kVersionPatch = 0;
+inline constexpr int kVersionPatch = 1;
 
 // ---------------------------------------------------------------------------
 // Page geometry

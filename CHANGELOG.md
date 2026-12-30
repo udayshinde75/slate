@@ -1,13 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.2.1
+
+**Upgrade from any earlier version.** This fixes two serious bugs, one of which could leave a database
+that does not open. SQL and the file format are unchanged since 1.1.0, so 1.1.0 and 1.2.0 can still
+open files from 1.2.1. Slate 1.0 cannot: see the note under 1.1.0 before upgrading from it.
 
 ### Fixed
 
 - **A `ROLLBACK` could fail, and the database could then not be opened again**, with the error
   `no room to redo a payload`. It took a transaction that deleted or shortened rows on a full page,
-  put many small rows in their place, and was then rolled back or cut short by a crash. Every version
-  so far has this. Nothing is lost: keep the database file and the `.wal` file next to it, and this
+  put many small rows in their place, and was then rolled back or cut short by a crash. Every earlier
+  version has this. Nothing is lost: keep the database file and the `.wal` file next to it, and this
   version opens them.
 - **All connections could stop for good** when one planned a query on a table that another was changing.
   It took a row that had grown, moved to another page and later moved back. This was seen on macOS, and

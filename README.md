@@ -232,6 +232,7 @@ src/common/      no dependencies
 src/storage/     disk, page and table primitives
 src/             buffer, index, recovery, concurrency, catalog, parser, planner, execution, engine, api
 tests/unit/      mirrors src/ one-to-one
+tests/stress/    many threads at once, and kills at random moments
 cmake/           warning and sanitizer policy as INTERFACE targets
 docs/design/     the original plan; docs/adr/ holds the decisions, docs/history/ old notes
 ```
