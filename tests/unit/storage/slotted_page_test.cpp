@@ -309,5 +309,34 @@ TEST(SlottedPage, RedoOfANewSlotIsRefusedWhenThePageIsReallyFull) {
   EXPECT_EQ(raw, before);
 }
 
+// An undone insert leaves its slot behind, and enough of them took the room that
+// a deleted row needs when the rest of its transaction is undone.
+TEST(SlottedPage, ADeletedRowFitsAgainOnceLaterInsertsAreUndone) {
+  auto raw = NewPage();
+  SlottedPage p{raw};
+  const std::string row(300, 'r');
+  while (p.Insert(AsBytes(row)).ok()) {
+  }
+  const uint16_t rows = p.slot_count();
+  std::vector<slot_id_t> small;
+  ASSERT_TRUE(p.Delete(4).ok());
+  ASSERT_TRUE(p.Delete(static_cast<slot_id_t>(rows - 1)).ok());
+  for (;;) {
+    auto slot = p.Insert(AsBytes("small"));
+    if (!slot.ok()) break;
+    small.push_back(slot.value());
+  }
+  ASSERT_GT(small.size(), 20u);
+
+  for (auto it = small.rbegin(); it != small.rend(); ++it) ASSERT_TRUE(p.RedoDeleteAt(*it).ok());
+  for (const int slot : {rows - 1, 4}) {
+    const Status back = p.RedoPlaceAt(static_cast<slot_id_t>(slot), AsBytes(row));
+    ASSERT_TRUE(back.ok()) << back.ToString();
+  }
+  EXPECT_EQ(p.LiveCount(), rows);
+  for (slot_id_t slot = 0; slot < rows; ++slot) EXPECT_EQ(ToStr(p.Get(slot).value()), row);
+  EXPECT_TRUE(p.Validate().ok());
+}
+
 }  // namespace
 }  // namespace slate

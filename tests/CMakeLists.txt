@@ -58,6 +58,8 @@ target_compile_definitions(constraints_test PRIVATE
 slate_add_test(window_test       unit/api/window_test.cpp)
 target_link_libraries(window_test PRIVATE slate)
 slate_add_test(btree_concurrency_test stress/btree_concurrency_test.cpp)
+slate_add_test(crash_connections_test stress/crash_connections_test.cpp)
+target_link_libraries(crash_connections_test PRIVATE slate)
 slate_add_test(lexer_test        unit/parser/lexer_test.cpp)
 slate_add_test(parser_test       unit/parser/parser_test.cpp)
 slate_add_test(binder_test       unit/planner/binder_test.cpp)

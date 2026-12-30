@@ -413,9 +413,16 @@ Result<bool> TableIterator::ReadForwarded() {
   if (state != SlotState::kForwarded) return false;
 
   SLATE_ASSIGN_OR_RETURN(const RID target, page.Forward(rid_.slot_id));
-  SLATE_ASSIGN_OR_RETURN(auto target_guard,
-                         heap_->pool()->FetchPageRead(target.page_id, AccessType::kLookup));
-  SLATE_ASSIGN_OR_RETURN(auto bytes, ConstSlottedPage{target_guard.data()}.Get(target.slot_id));
+  // A row that moved away can later have moved back to the page it left. Latching
+  // that a second time would wait for any writer who came in between, who is
+  // waiting for the first.
+  ReadPageGuard target_guard;
+  if (target.page_id != rid_.page_id) {
+    SLATE_ASSIGN_OR_RETURN(target_guard,
+                           heap_->pool()->FetchPageRead(target.page_id, AccessType::kLookup));
+    page = ConstSlottedPage{target_guard.data()};
+  }
+  SLATE_ASSIGN_OR_RETURN(auto bytes, page.Get(target.slot_id));
   forwarded_ = Tuple::Copy(bytes);
   return true;
 }

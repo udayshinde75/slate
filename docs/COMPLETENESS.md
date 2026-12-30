@@ -43,10 +43,13 @@ As of version 1.2.0. What changed between versions is in [CHANGELOG.md](../CHANG
   to its table.
 - The same databases used and killed again and again, sometimes while they recover, and compared each
   time with what had been committed.
+- Thirteen connections with a cache that is too small, killed at random moments, and every row, index
+  and balance compared with what each connection had committed
+  (`tests/stress/crash_connections_test.cpp`).
 - Every order in which the steps of taking and giving up a shared table lock, and of reading a page
   without locking it, can happen, tried on models of that code.
 
-The scripts for the last four are in `scripts/checks/`.
+The other checks from SQLite on are in `scripts/checks/`.
 
 ## Not supported
 
@@ -63,6 +66,8 @@ windows.
 - **More threads help reading, not writing.** Writers to one table take turns. Reading by key, 4
   threads manage about 1.7 times what one does and 8 about 2.1 times; scanning a table, 3.4 and 4
   times (Apple M2, which has 4 fast cores and 4 slow ones).
+- **Creating, changing or dropping a table, index or view waits for every open transaction to end**,
+  and they for it, even if they use other tables.
 - **`ON DELETE RESTRICT` allows one `DELETE` to remove a row together with the rows that refer to it**,
   in a table that refers to itself. SQLite refuses that. No reference is left broken.
 - **A crash can waste space.** Pages that were free, or being freed, are forgotten rather than reused.
